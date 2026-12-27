@@ -16,6 +16,7 @@ struct Entry {
     model: String,
     age: String,
     searchable: String,
+    resume: bool,
 }
 
 pub(super) struct Picker {
@@ -63,6 +64,7 @@ impl Picker {
                         model,
                         age: age(now.duration_since(session.modified).unwrap_or_default()),
                         searchable,
+                        resume: false,
                     }
                 })
                 .collect(),
@@ -88,6 +90,7 @@ impl Picker {
                     age: choice.origin.clone(),
                     searchable: format!("{} {} {}", choice.model, choice.id, choice.origin)
                         .to_lowercase(),
+                    resume: choice.resume,
                 })
                 .collect(),
             query: String::new(),
@@ -172,11 +175,26 @@ impl Picker {
             let details = self.matching().nth(self.selected).map(|entry| {
                 Paragraph::new(vec![
                     styled(format!("Model: {}", safe(&entry.title, 256, false)), INK),
+                    styled(format!("Profile: {}", safe(&entry.model, 120, false)), INK),
                     styled(format!("Endpoint: {}", safe(&entry.age, 200, false)), INK),
-                    styled("y starts fresh · Esc cancels", MUTED),
+                    styled(
+                        if entry.resume {
+                            "y uses saved model · Esc cancels"
+                        } else {
+                            "y starts fresh · Esc cancels"
+                        },
+                        MUTED,
+                    ),
                 ])
                 .wrap(Wrap { trim: false })
-                .block(block(" Review new chat ", EDGE))
+                .block(block(
+                    if entry.resume {
+                        " Review saved model "
+                    } else {
+                        " Review new chat "
+                    },
+                    EDGE,
+                ))
             });
             if let Some(details) = details {
                 self.page_size = usize::from(
@@ -231,7 +249,15 @@ impl Picker {
             let selected = position == self.selected;
             let active = self.current.as_deref() == Some(entry.id.as_str());
             let marker = if selected { "›" } else { " " };
-            let current = if active { " · current" } else { "" };
+            let current = if active && self.mode == Mode::Profiles {
+                " · active profile"
+            } else if active {
+                " · current session"
+            } else if entry.resume {
+                " · for this session"
+            } else {
+                ""
+            };
             let label = format!(" {marker} {}{current}", entry.title);
             lines.push(if selected {
                 Line::styled(
@@ -242,14 +268,16 @@ impl Picker {
                 styled(label, INK)
             });
             if !compact {
-                lines.push(styled(
-                    format!("   {} · {} · {}", entry.age, entry.model, entry.id),
-                    MUTED,
-                ));
+                let detail = if self.mode == Mode::Profiles {
+                    format!("   {} · {}", entry.model, entry.age)
+                } else {
+                    format!("   {} · {} · {}", entry.age, entry.model, entry.id)
+                };
+                lines.push(styled(detail, MUTED));
             }
         }
         let title = if self.mode == Mode::Profiles {
-            " New chat profile "
+            " Saved model profiles "
         } else if self.limited {
             " Recent sessions "
         } else {
@@ -271,7 +299,7 @@ impl Picker {
                     .map_or_else(String::new, |entry| {
                         let short_id = entry.id.chars().take(8).collect::<String>();
                         if self.mode == Mode::Profiles {
-                            format!(" {}", safe(&entry.age, 120, false))
+                            format!(" Profile: {}", safe(&entry.model, 120, false))
                         } else {
                             format!(" {} · {}", short_id, entry.model)
                         }

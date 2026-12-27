@@ -1,4 +1,4 @@
-use super::{recall_text, safe, Tool, Turn, MAX_TOOLS, MAX_TURNS};
+use super::{recall_text, safe, ModelIdentity, Tool, Turn, MAX_TOOLS, MAX_TURNS};
 use soulsteads_harness::{
     error::HarnessError,
     journal::{derive_runs, Record, SessionDisplaySnapshot, SessionStore},
@@ -9,6 +9,7 @@ use std::time::Duration;
 pub(super) struct History {
     pub turns: VecDeque<Turn>,
     pub summary: String,
+    pub model: ModelIdentity,
 }
 
 impl History {
@@ -131,7 +132,15 @@ impl History {
                 _ => {}
             }
         }
-        Ok(Self { turns, summary })
+        Ok(Self {
+            turns,
+            summary,
+            model: ModelIdentity {
+                model: state.model,
+                provider: state.provider,
+                endpoint: state.endpoint_sha256,
+            },
+        })
     }
 }
 

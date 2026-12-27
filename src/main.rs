@@ -14,6 +14,7 @@ use soulsteads_harness::journal::observation;
 use soulsteads_harness::journal::{derive_runs, SessionStore};
 use soulsteads_harness::mcp::{validate_inline_upload_cli_config, InlineUploadRequest, McpHost};
 use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
+use soulsteads_harness::provider::OfflineIdentity;
 use soulsteads_harness::usage::{
     ModelFailureCoverage, ResponseCoverage, RunUsageCoverage, SessionUsage,
 };
@@ -337,7 +338,7 @@ enum Cmd {
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
     /// exits. Use /help to see chat commands. In the full-screen terminal,
     /// /sessions browses saved sessions, /new starts a fresh chat, and
-    /// /profiles selects a saved model for a fresh chat.
+    /// /model reviews a saved model profile.
     Chat {
         /// Open the full-screen terminal interface (requires an interactive terminal).
         #[arg(long)]
@@ -2860,7 +2861,7 @@ async fn prepare(
 const CHAT_HELP: &str = r"Chat commands
 
   /config               Set up a new local LLM profile (TUI only)
-  /profiles             Choose a saved model for a fresh chat (TUI only)
+  /model                Review saved model profiles (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /sessions             Browse saved sessions (TUI only)
@@ -2977,26 +2978,35 @@ fn select_chat_profile(
     choices: &mut Vec<terminal_config::ProfileChoice>,
     line: &str,
 ) -> Option<terminal_config::ProfileChoice> {
-    if line == "/profiles" {
+    if line.starts_with('/') {
+        if !matches!(line, "/model" | "/profiles") {
+            ui.notice("Use /model to review the saved profiles.".into());
+            return None;
+        }
         match terminal_config::profiles(loaded, current) {
-            Ok(profiles) => {
-                ui.show_profiles(&profiles);
+            Ok(mut profiles) => {
+                ui.show_profiles(&mut profiles);
                 *choices = profiles;
             }
             Err(error) => ui.notice(error.into()),
         }
         return None;
     }
-    let index = line.strip_prefix("\0profile:")
+    let index = line
+        .strip_prefix("\0profile:")
         .and_then(|index| index.parse::<usize>().ok())
         .and_then(|index| index.checked_sub(1));
     let Some(index) = index.filter(|&index| index < choices.len()) else {
-        ui.notice("Open /profiles and review a model before starting a fresh chat.".into());
+        ui.notice("Open /model and review a saved profile first.".into());
         return None;
     };
     let selected = choices.swap_remove(index);
     choices.clear();
     Some(selected)
+}
+
+fn is_model_navigation(command: &str) -> bool {
+    matches!(command, "/model" | "/profiles") || command.starts_with("\0profile:")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3108,20 +3118,48 @@ async fn chat(
     let mut last_status = RunStatus::Completed;
     let mut last_turn: Option<RunStatus> = None;
     let exit = 'runtime: loop {
-        let mut config_wizard =
-            terminal_config::Wizard::new(first_run && active_profile.is_none(), create_parent, sel.workspace.clone());
+        let mut config_wizard = terminal_config::Wizard::new(
+            first_run && active_profile.is_none(),
+            create_parent,
+            sel.workspace.clone(),
+        );
         let needs_model_setup =
             terminal_config::needs_setup(&loaded.config.provider, sel.model.as_deref());
+        let profile = active_profile
+            .as_deref()
+            .or_else(|| {
+                loaded
+                    .config_file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+            })
+            .unwrap_or("(unnamed)");
+        let profile = if sel.model.is_some() {
+            format!("{profile} (model override)")
+        } else {
+            profile.to_owned()
+        };
         // Opening a TUI, including configuration, is an inspect-only action.
         // Don't initialize the engine or start MCP until the operator submits work.
         if let Some(ui) = view.as_ref() {
+            let mut configured = loaded.config.provider.clone();
+            if let Some(model) = &sel.model {
+                configured.model = Some(model.clone());
+            }
+            let identity = OfflineIdentity::from_config(&configured).ok();
+            ui.set_model(
+                identity
+                    .as_ref()
+                    .map(|provider| provider as &dyn soulsteads_harness::provider::Provider),
+                &profile,
+            );
             let mut summary = if let Some(id) = session.as_deref() {
                 ui.restore_history(&session_store, id)
             } else if needs_model_setup {
                 "LLM setup is needed. Use /config to create an endpoint profile.".into()
             } else {
                 format!(
-                    "Agent: {} · Model: {} · no session yet",
+                    "Agent: {} · Active model: {} · no session yet",
                     terminal_safe(&loaded.config.agent.id, false),
                     terminal_safe(
                         sel.model
@@ -3132,12 +3170,7 @@ async fn chat(
                     )
                 )
             };
-            let model = sel
-                .model
-                .as_deref()
-                .or(loaded.config.provider.model.as_deref())
-                .unwrap_or("default model");
-            let label = format!("{} · {model}", loaded.config.agent.id);
+            let label = loaded.config.agent.id.clone();
             if let Err(e) = ui.open(
                 &label,
                 if session.is_some() {
@@ -3191,14 +3224,22 @@ async fn chat(
                     ui.notice("Finish with /config save or /config cancel first.".into());
                     continue;
                 }
-                if command == "/profiles" || command.starts_with("\0profile:") {
-                    if let Some(choice) = select_chat_profile(ui, &loaded, active_profile.as_deref(), &mut profile_choices, t) {
-                        let _ = ui.switch_history(&session_store, None);
+                if is_model_navigation(command) {
+                    if let Some(choice) = select_chat_profile(
+                        ui,
+                        &loaded,
+                        active_profile.as_deref(),
+                        &mut profile_choices,
+                        t,
+                    ) {
+                        if !choice.resume {
+                            let _ = ui.switch_history(&session_store, None);
+                            session = None;
+                        }
                         reset_session_input(ui, &mut input, &mut ack);
                         loaded.config.provider = choice.configured_provider;
                         active_profile = Some(choice.id);
                         sel.model = None;
-                        session = None;
                         allow_instruction_change = false;
                         allow_grants_change = false;
                         last_status = RunStatus::Completed;
@@ -3232,7 +3273,7 @@ async fn chat(
                         "{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts."
                     )),
                     "/status" if arguments.is_empty() => {
-                        ui.notice(format!("{summary}\nNo turn started in this chat."));
+                        ui.notice(format!("{summary}\nProfile: {}\nNo turn started in this chat.", terminal_safe(&profile, false)));
                     }
                     "/status" => ui.notice("usage: /status".into()),
                     "/session" => ui.notice(format!("Session: {}", terminal_safe(session.as_deref().unwrap_or("(none yet)"), false))),
@@ -3358,11 +3399,8 @@ async fn chat(
             )
         };
         if let Some(ui) = &view {
-            if let Err(e) = ui.open(
-                &format!("{agent} · {model}"),
-                &workspace,
-                session.as_deref(),
-            ) {
+            ui.set_model(Some(engine.provider.as_ref()), &profile);
+            if let Err(e) = ui.open(&agent, &workspace, session.as_deref()) {
                 if let Some(h) = &host {
                     shutdown_bounded(h).await;
                 }
@@ -3409,10 +3447,19 @@ async fn chat(
                 notice!("Finish with /config save or /config cancel first.");
                 continue;
             }
-            if command == "/profiles" || command.starts_with("\0profile:") {
+            if is_model_navigation(command) {
                 if let Some(ui) = &view {
-                    if let Some(choice) = select_chat_profile(ui, &loaded, active_profile.as_deref(), &mut profile_choices, t) {
-                        let _ = ui.switch_history(&session_store, None);
+                    if let Some(choice) = select_chat_profile(
+                        ui,
+                        &loaded,
+                        active_profile.as_deref(),
+                        &mut profile_choices,
+                        t,
+                    ) {
+                        if !choice.resume {
+                            let _ = ui.switch_history(&session_store, None);
+                            session = None;
+                        }
                         reset_session_input(ui, &mut input, &mut ack);
                         drop(engine);
                         if let Some(host) = &host {
@@ -3422,7 +3469,6 @@ async fn chat(
                         loaded.config.provider = choice.configured_provider;
                         active_profile = Some(choice.id);
                         sel.model = None;
-                        session = None;
                         allow_instruction_change = false;
                         allow_grants_change = false;
                         last_status = RunStatus::Completed;
@@ -3430,7 +3476,7 @@ async fn chat(
                         continue 'runtime;
                     }
                 } else {
-                    notice!("Use chat --tui to choose a profile for a new chat.");
+                    notice!("Use chat --tui to review saved model profiles.");
                 }
                 continue;
             }
@@ -3475,7 +3521,8 @@ async fn chat(
                     let id = terminal_safe(session.as_deref().unwrap_or("(not started)"), false);
                     let status = last_turn.map_or("(none in this chat)", RunStatus::as_str);
                     notice!(
-                        "Chat status\n  Agent: {agent}\n  Model: {model} ({provider})\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}"
+                        "Chat status\n  Agent: {agent}\n  Active model: {model} ({provider})\n  Profile: {}\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}",
+                        terminal_safe(&profile, false)
                     );
                     continue;
                 }

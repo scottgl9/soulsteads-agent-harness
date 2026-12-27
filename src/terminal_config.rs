@@ -203,6 +203,7 @@ pub(crate) struct ProfileChoice {
     pub origin: String,
     pub configured_provider: ProviderConfig,
     pub active: bool,
+    pub resume: bool,
 }
 
 /// Numbered choices are snapshots of private profiles next to this config.
@@ -318,6 +319,7 @@ pub(crate) fn profiles(
             model,
             origin: url.origin().ascii_serialization(),
             configured_provider: parsed,
+            resume: false,
         });
         if choices.len() == 24 {
             break;

@@ -159,20 +159,28 @@ filter the list. Use the arrow keys and Enter to open, or Esc to return
 to your draft. Use `/resume SESSION_ID` to open a journal directly and
 `/new` to start a fresh chat with the current profile.
 
-Opening a saved chat shows its history before submitting a turn. The
-next turn checks the saved model, workspace, and grants against
-the active profile. Changing chats clears pending input and acknowledgements
-from the previous conversation. The picker shows up to 64 recent journals.
-The `sessions` CLI command lists IDs outside the picker.
+Opening a saved chat shows its history before submitting a turn. If the
+saved model or endpoint differs from the active profile, Harness keeps your
+draft in the composer. Press F7 to review a compatible profile for that
+session. The next turn still checks the saved workspace and grants.
+Changing chats clears pending input and acknowledgements from the previous
+conversation. The picker shows up to 64 recent journals. The `sessions` CLI
+command lists IDs outside the picker.
 
-### Choose a saved model for a new chat
+### Choose a saved model
 
-Press F7 or enter `/profiles` to find private TOML profiles next to the
-active config. Filter by model, profile filename, or endpoint origin.
-Press Enter to review the full model and endpoint origin, then `y` to
-start a fresh chat. Escape returns to the current chat and its draft.
-The profile takes effect on the next turn. To continue an older chat,
-choose its original model profile before resuming.
+The terminal header shows the current model and profile filename. Press F7
+or enter `/model` to find private TOML profiles next to the launch config.
+Filter by model, profile filename, or endpoint origin. Press Enter to review
+the model, profile, and endpoint, then `y` to apply the choice. Escape
+returns to your chat and draft. If a saved chat needs its original model,
+choosing a profile with the same model, provider, and endpoint lets you
+continue that chat with its draft. Choosing a different model starts a
+fresh chat.
+
+Harness sends the next message only when you submit it. To start with a
+particular profile after restarting Harness, pass its file with `--config`.
+`/profiles` remains an alias for `/model`.
 
 The picker uses the selected provider settings and keeps the active
 workspace and approvals. Candidates must match the non-provider

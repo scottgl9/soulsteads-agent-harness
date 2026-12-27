@@ -19,6 +19,7 @@ use soulsteads_harness::{
     events::{Envelope, Event, EventSink},
     interactive::{approval_details, terminal_safe},
     policy::{ApprovalDecision, ApprovalRequest, Approver},
+    provider::{OfflineIdentity, Provider},
 };
 use std::{
     collections::VecDeque,
@@ -48,6 +49,24 @@ const MIN_ROWS: u16 = 10;
 
 type Screen = Terminal<CrosstermBackend<Stderr>>;
 pub(crate) struct View(Mutex<State>);
+
+#[derive(PartialEq, Eq)]
+struct ModelIdentity {
+    model: String,
+    provider: String,
+    endpoint: String,
+}
+
+impl ModelIdentity {
+    fn from_provider(provider: &dyn Provider) -> Self {
+        Self {
+            model: provider.model().to_owned(),
+            provider: provider.capabilities().provider.to_owned(),
+            endpoint: provider.endpoint_id(),
+        }
+    }
+}
+
 struct State {
     screen: Option<Screen>,
     editor: TextArea<'static>,
@@ -55,6 +74,9 @@ struct State {
     past: VecDeque<Turn>,
     notices: VecDeque<String>,
     label: String,
+    model: Option<ModelIdentity>,
+    saved_model: Option<ModelIdentity>,
+    profile: String,
     workspace: String,
     session: String,
     dirty: bool,
@@ -120,7 +142,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "Find and reopen a saved session"),
     ("/resume", "Open a saved session by ID"),
     ("/new", "Start a clean chat with this profile"),
-    ("/profiles", "Choose a profile for a new chat"),
+    ("/model", "Review saved model profiles"),
     ("/stop", "Cancel active work"),
     ("/compact", "Summarize context"),
     ("/skill", "Use a skill"),
@@ -182,6 +204,9 @@ impl View {
             past: VecDeque::new(),
             notices: VecDeque::new(),
             label: String::new(),
+            model: None,
+            saved_model: None,
+            profile: String::new(),
             workspace: String::new(),
             session: String::new(),
             dirty: true,
@@ -245,12 +270,16 @@ impl View {
         let summary = match history {
             Ok(h) => {
                 s.past = h.turns;
+                s.saved_model = Some(h.model);
                 h.summary
             }
-            Err(e) => format!(
-                "Saved session is unavailable: {} · see show --human",
-                safe(&e.to_string(), 190, false)
-            ),
+            Err(e) => {
+                s.saved_model = None;
+                format!(
+                    "Saved session is unavailable: {} · see show --human",
+                    safe(&e.to_string(), 190, false)
+                )
+            }
         };
         s.saved_summary = Some(summary.clone());
         s.dirty = true;
@@ -267,8 +296,23 @@ impl View {
         s.dirty = true;
     }
 
-    pub(crate) fn show_profiles(&self, choices: &[crate::terminal_config::ProfileChoice]) {
+    pub(crate) fn set_model(&self, provider: Option<&dyn Provider>, profile: &str) {
         let mut s = self.0.lock().unwrap();
+        s.model = provider.map(ModelIdentity::from_provider);
+        s.profile = safe(profile, 120, false);
+        s.dirty = true;
+    }
+
+    pub(crate) fn show_profiles(&self, choices: &mut [crate::terminal_config::ProfileChoice]) {
+        let mut s = self.0.lock().unwrap();
+        let mismatched = s.model_mismatch();
+        for choice in choices.iter_mut() {
+            if let Ok(provider) = OfflineIdentity::from_config(&choice.configured_provider) {
+                let identity = ModelIdentity::from_provider(&provider);
+                choice.active &= s.model.as_ref() == Some(&identity);
+                choice.resume = mismatched && s.saved_model.as_ref() == Some(&identity);
+            }
+        }
         s.sessions = Some(sessions::Picker::profiles(choices));
         s.dirty = true;
     }
@@ -286,10 +330,12 @@ impl View {
         s.past.clear();
         s.notices.clear();
         s.saved_summary = None;
+        s.saved_model = None;
         s.session = session.unwrap_or_default().to_owned();
         if let Some(history) = history {
             s.past = history.turns;
             s.saved_summary = Some(history.summary);
+            s.saved_model = Some(history.model);
         }
         s.editor = editor();
         s.recall = None;
@@ -492,7 +538,7 @@ impl View {
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
-                    KeyCode::F(7) => return Ok(Some("/profiles".into())),
+                    KeyCode::F(7) => return Ok(Some("/model".into())),
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.recall_prompt(false)
                     }
@@ -525,6 +571,15 @@ impl View {
                     }
                     KeyCode::Enter => {
                         let text = s.editor.lines().join("\n");
+                        let command = text.split_whitespace().next().unwrap_or_default();
+                        if s.model_mismatch()
+                            && !command.is_empty()
+                            && (!command.starts_with('/')
+                                || matches!(command, "/compact" | "/retry" | "/skill"))
+                        {
+                            s.push_notice("Choose this chat's saved model with F7 or /model. Your draft is still in the composer.");
+                            return Ok(None);
+                        }
                         s.editor = editor();
                         s.recall = None;
                         s.draft.clear();
@@ -595,6 +650,10 @@ fn interrupt_process() {
 }
 
 impl State {
+    fn model_mismatch(&self) -> bool {
+        self.saved_model.is_some() && self.saved_model != self.model
+    }
+
     fn push_notice(&mut self, text: &str) {
         self.notices.push_back(safe(text, 8192, true));
         if self.notices.len() > 8 {
@@ -724,6 +783,7 @@ impl State {
     }
 
     fn draw(&mut self) -> io::Result<()> {
+        let model_mismatch = self.model_mismatch();
         let selected = self.selected_activity();
         let expanded = self.expanded_activity();
         let commands = self.commands();
@@ -753,29 +813,38 @@ impl State {
                 return;
             }
             let compact = area.width < 74;
+            let show_profile = self.approval.is_none() && (!compact || area.height >= 14);
             let footer_rows =
                 u16::from(compact && area.height >= 14 && self.approval.is_none()) + 1;
             let composer_rows =
                 (self.editor.lines().len().min(8) as u16 + 2).clamp(3, (area.height / 3).max(3));
             let [header, body, suggestions, composer, footer] = Layout::vertical([
-                Constraint::Length(if self.saved_summary.is_some() { 3 } else { 2 }),
+                Constraint::Length(
+                    2 + u16::from(show_profile) + u16::from(self.saved_summary.is_some()),
+                ),
                 Constraint::Min(1),
                 Constraint::Length(u16::from(suggestion.is_some() && self.approval.is_none())),
                 Constraint::Length(composer_rows),
                 Constraint::Length(footer_rows),
             ])
             .areas(area);
-            let title = Line::from(vec![
-                Span::styled(
-                    if compact {
-                        "  HARNESS"
-                    } else {
-                        "  SOULSTEADS  /  HARNESS"
-                    },
+            let model = self
+                .model
+                .as_ref()
+                .map_or("Not configured".to_owned(), |value| {
+                    safe(&value.model, 200, false)
+                });
+            let mut title = Vec::new();
+            if !compact {
+                title.push(Span::styled(
+                    "  SOULSTEADS  /  HARNESS   ",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("   {}", self.label), Style::default().fg(INK)),
-            ]);
+                ));
+            }
+            title.push(Span::styled(
+                format!("Model: {model}"),
+                Style::default().fg(INK),
+            ));
             let workspace = if compact && self.workspace.starts_with('/') {
                 self.workspace
                     .rsplit('/')
@@ -785,8 +854,34 @@ impl State {
             } else {
                 self.workspace.clone()
             };
-            let mut header_lines = vec![title, styled(format!("  {workspace}"), MUTED)];
-            if let Some(summary) = &self.saved_summary {
+            let mut header_lines = vec![Line::from(title)];
+            if show_profile {
+                let profile = if compact {
+                    format!("Profile: {}", self.profile)
+                } else {
+                    format!("  Profile: {} · Agent: {}", self.profile, self.label)
+                };
+                header_lines.push(styled(profile, MUTED));
+            }
+            header_lines.push(styled(
+                if compact {
+                    workspace
+                } else {
+                    format!("  {workspace}")
+                },
+                MUTED,
+            ));
+            if let Some(saved) = self.saved_model.as_ref().filter(|_| model_mismatch) {
+                let saved_model = safe(&saved.model, 200, false);
+                header_lines.push(styled(
+                    if compact {
+                        format!("Saved model: {saved_model}")
+                    } else {
+                        format!("  Saved model: {saved_model} · Choose its profile with /model")
+                    },
+                    AMBER,
+                ));
+            } else if let Some(summary) = &self.saved_summary {
                 header_lines.push(styled(format!("  {summary}"), AMBER));
             }
             frame.render_widget(Paragraph::new(header_lines), header);
@@ -959,14 +1054,17 @@ impl State {
                 );
             }
             frame.render_widget(&self.editor, composer);
-            let hints =
-                "  Enter send · F2 activity · F3/F4 turn · F6 sessions · F7 profiles · /help";
-            let footer_text = if self.scroll > 0 && compact {
+            let hints = "  Enter send · F2 activity · F3/F4 turn · F6 sessions · F7 models · /help";
+            let footer_text = if model_mismatch && compact && footer.height > 1 {
+                "Choose the saved model to send\nF6 sessions · F7 models".into()
+            } else if model_mismatch {
+                "F7 choose saved model · F6 sessions".into()
+            } else if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nF6 sessions · F7 profiles".into()
+                "Enter send · Alt+Enter ↵\nF6 sessions · F7 models".into()
             } else if compact {
-                "Enter send · F6 sessions".into()
+                "Enter send · F6/F7 pick".into()
             } else if !self.session.is_empty() && footer.width >= 96 {
                 format!(
                     "{hints} · {}",
