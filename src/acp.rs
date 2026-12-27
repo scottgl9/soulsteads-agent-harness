@@ -66,7 +66,27 @@ struct Session {
     /// the operator enabled `acp.client_mcp_servers`. Every tool asks.
     client_mcp: Vec<McpServerConfig>,
     active: Mutex<Option<ActiveTurn>>,
+    closing: AtomicBool,
+    settled: tokio::sync::Notify,
     fresh_goal: Option<crate::engine::FreshGoalSession>,
+}
+
+impl Session {
+    fn new(
+        workspace: PathBuf,
+        client_mcp: Vec<McpServerConfig>,
+        fresh_goal: Option<crate::engine::FreshGoalSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            workspace,
+            model: Mutex::new(None),
+            client_mcp,
+            active: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            settled: tokio::sync::Notify::new(),
+            fresh_goal,
+        })
+    }
 }
 
 struct PromptTurn {
@@ -895,7 +915,10 @@ impl Shared {
         if loading.as_deref() == Some(key) {
             return Err(invalid_params("session history is still loading"));
         }
-        if sessions.contains_key(key) {
+        if let Some(attached) = sessions.get(key) {
+            if attached.closing.load(Ordering::Acquire) {
+                return Err(invalid_params("session is closing"));
+            }
             return Ok(false);
         }
         let reserved = usize::from(
@@ -906,7 +929,7 @@ impl Shared {
         if sessions.len() + reserved >= max {
             return Err(rpc(
                 acp::Error::invalid_request(),
-                format!("session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); slots are held until the connection closes"),
+                format!("session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); close an attached session to free a slot"),
                 json!({"limit": max}),
             ));
         }
@@ -916,6 +939,49 @@ impl Shared {
 
     fn release(&self, key: &str) {
         self.sessions.lock().unwrap().remove(key);
+    }
+
+    fn begin_close(&self, sid: &str) -> Result<Option<Arc<Session>>, acp::Error> {
+        self.require_init()?;
+        let sessions = self.sessions.lock().unwrap();
+        if self.pending_load.lock().unwrap().as_deref() == Some(sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
+        let Some(session) = sessions.get(sid) else {
+            return Ok(None);
+        };
+        let active = session.active.lock().unwrap();
+        if session.closing.swap(true, Ordering::AcqRel) {
+            return Err(invalid_params("session is already closing"));
+        }
+        if let Some(turn) = active.as_ref() {
+            if let Some(remote) = &self.remote {
+                remote.wire.cancel_explicitly(sid);
+            }
+            turn.cancel.cancel();
+        }
+        Ok(Some(session.clone()))
+    }
+
+    async fn finish_close(&self, sid: &str, session: &Arc<Session>) {
+        // Only the request which marked this attachment as closing waits here.
+        // Keep cancellation and the prompt's journal/transport cleanup ahead
+        // of detaching ownership and handing the slot back to the connection.
+        while session.active.lock().unwrap().is_some() {
+            session.settled.notified().await;
+        }
+        let mut owners = self.remote.as_ref().map(|remote| {
+            (remote, remote.scope.attachments.lock().unwrap())
+        });
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(sid).is_some_and(|current| Arc::ptr_eq(current, session)) {
+            sessions.remove(sid);
+            if let Some((remote, owners)) = &mut owners {
+                if owners.get(sid) == Some(&remote.id) {
+                    owners.remove(sid);
+                }
+            }
+        }
     }
 
     fn engine_for(
@@ -1000,6 +1066,9 @@ impl Shared {
         // Serialize model selection with prompt admission. No switch can land
         // between turn admission and taking the turn's model snapshot.
         let active = session.active.lock().unwrap();
+        if session.closing.load(Ordering::Acquire) {
+            return Err(invalid_params("session is closing"));
+        }
         if active.is_some() {
             return Err(invalid_params("Cannot change model during an active turn"));
         }
@@ -1018,19 +1087,10 @@ impl Shared {
             &req.mcp_servers,
             req.system_prompt.is_some(),
         )?;
-        let session = |fresh_goal| {
-            Arc::new(Session {
-                workspace: ws.clone(),
-                client_mcp: client.clone(),
-                model: Mutex::new(None),
-                active: Mutex::new(None),
-                fresh_goal,
-            })
-        };
         // Reserve the slot (check + insert in one critical section) under a
         // placeholder key, then swap in the real id.
         let placeholder = format!("pending-{}", uuid::Uuid::new_v4());
-        self.reserve(&placeholder, session(None))?;
+        self.reserve(&placeholder, Session::new(ws.clone(), client.clone(), None))?;
         // Serialize creation and claiming so a second connection cannot
         // attach the just-published journal before its creator claims it.
         let mut attachments = self
@@ -1046,7 +1106,7 @@ impl Shared {
         if let Some((remote, attachments)) = &mut attachments {
             attachments.insert(id.clone(), remote.id);
         }
-        sessions.insert(id.clone(), session(fresh_goal));
+        sessions.insert(id.clone(), Session::new(ws, client, fresh_goal));
         let mut response = s::NewSessionResponse::new(id);
         response.config_options = self.model_options(None);
         Ok(response)
@@ -1196,13 +1256,7 @@ impl Shared {
                 ));
             }
         }
-        let session = Arc::new(Session {
-            workspace,
-            client_mcp,
-            model: Mutex::new(None),
-            active: Mutex::new(None),
-            fresh_goal: None,
-        });
+        let session = Session::new(workspace, client_mcp, None);
         let reserved = self.reserve(sid, session.clone())?;
         let r = self
             .restore_updates(sid, &session, replay.is_some())
@@ -1264,6 +1318,9 @@ impl Shared {
             ));
         }
         match sessions.get(&sid) {
+            Some(found) if found.closing.load(Ordering::Acquire) => {
+                return Err(invalid_params("session is closing"));
+            }
             Some(found) if found.active.lock().unwrap().is_some() => {
                 return Err(invalid_params("session has a prompt turn in flight"));
             }
@@ -1282,13 +1339,7 @@ impl Shared {
                 sid,
                 new_attachment,
             },
-            Arc::new(Session {
-                workspace,
-                client_mcp,
-                model: Mutex::new(None),
-                active: Mutex::new(None),
-                fresh_goal: None,
-            }),
+            Session::new(workspace, client_mcp, None),
         ))
     }
 
@@ -1442,6 +1493,9 @@ impl Shared {
         let acp_cancellation;
         {
             let mut active = session.active.lock().unwrap();
+            if session.closing.load(Ordering::Acquire) {
+                return Err(invalid_params("session is closing"));
+            }
             if active.is_some() {
                 return Err(rpc(
                     acp::Error::invalid_request(),
@@ -1629,8 +1683,8 @@ impl Shared {
 }
 
 /// Spawn a prompt task, first reaping every task that has already finished so
-/// the tracked set is bounded by the tasks actually running (at most one per
-/// session, and sessions are capped) rather than growing per prompt. Returns
+/// the tracked set is bounded by the prompts and closes actually running
+/// rather than growing per prompt. Returns
 /// the number of tasks tracked after the spawn.
 fn spawn_reaping<F>(runs: &Mutex<tokio::task::JoinSet<()>>, fut: F) -> usize
 where
@@ -1651,7 +1705,8 @@ fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::In
         .session_capabilities(
             s::SessionCapabilities::new()
                 .list(s::SessionListCapabilities::new())
-                .resume(s::SessionResumeCapabilities::new()),
+                .resume(s::SessionResumeCapabilities::new())
+                .close(s::SessionCloseCapabilities::new()),
         )
         .prompt_capabilities(s::PromptCapabilities::new().image(vision))
         .mcp_capabilities(s::McpCapabilities::new());
@@ -1795,6 +1850,7 @@ async fn serve_connection(
         shared.clone(),
     );
     let model_control = shared.clone();
+    let close_control = shared.clone();
     let result = Agent
         .v1()
         .on_receive_request(
@@ -1942,6 +1998,24 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_request(
+            async move |req: s::CloseSessionRequest, responder, _cx| {
+                let sid = req.session_id.0.to_string();
+                match close_control.begin_close(&sid) {
+                    Ok(Some(session)) => {
+                        let shared = close_control.clone();
+                        spawn_reaping(&close_control.runs, async move {
+                            shared.finish_close(&sid, &session).await;
+                            let _ = responder.respond(s::CloseSessionResponse::new());
+                        });
+                        Ok(())
+                    }
+                    Ok(None) => responder.respond(s::CloseSessionResponse::new()),
+                    Err(error) => responder.respond_with_error(error),
+                }
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: s::PromptRequest, responder, cx| match s5.begin_prompt(&req) {
                 Err(e) => responder.respond_with_error(e),
                 Ok(turn) => {
@@ -1959,8 +2033,8 @@ async fn serve_connection(
                             remote.wire.finish_turn(&sid);
                         }
                         *active = None;
-                        drop(active);
                         let _ = responder.respond_with_result(result);
+                        session.settled.notify_one();
                     });
                     Ok(())
                 }

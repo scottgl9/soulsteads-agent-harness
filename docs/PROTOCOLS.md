@@ -84,6 +84,7 @@ also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 | `session/list` | Read-only inventory in session ID order, 50 entries per page. Continue with `nextCursor` in the same agent, canonical home and canonical cwd filter. Unreadable, corrupt, torn or live-writer journals are omitted. Inventory neither repairs state nor claims that a session will load. |
 | `session/load` | Attach and replay historical updates. |
 | `session/resume` | Attach with the same admission and slots, without historical updates. |
+| `session/close` | Cancel and settle an active turn on this connection, then detach and release its slot. The saved journal remains available for an explicit load or resume. |
 | `session/cancel` | Cancel the local wait and owned turn cleanup. This does not promise remote cancellation or rollback of an already started effect. |
 
 After loading or resuming, the next prompt uses the same journal context and

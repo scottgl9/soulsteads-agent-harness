@@ -392,6 +392,7 @@ async fn initialize_reports_honest_capabilities_and_no_auth() {
             let c = &r.agent_capabilities;
             assert!(c.load_session);
             assert!(c.session_capabilities.list.is_some());
+            assert!(c.session_capabilities.close.is_some());
             assert!(!c.prompt_capabilities.image);
             assert!(!c.prompt_capabilities.audio);
             assert!(!c.prompt_capabilities.embedded_context);
@@ -1305,6 +1306,41 @@ async fn sessions_per_connection_are_capped_with_a_protocol_error() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn close_releases_a_slot_and_preserves_the_session_for_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("first")), ok(text_body("continued"))]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.limits = "max_acp_sessions = 1";
+    let recorder = Rec::new(Perm::Allow);
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            init(&client).await;
+            let first = new_session(&client, &setup.workspace()).await?;
+            prompt(&client, &first, text("remember original history")).await?;
+            let saved = std::fs::read(setup.session_path(&first)).unwrap();
+            for _ in 0..2 {
+                client.send_request(s::CloseSessionRequest::new(first.clone())).block_task().await?;
+            }
+            assert!(prompt(&client, &first, text("detached prompt")).await.is_err());
+            assert_eq!(std::fs::read(setup.session_path(&first)).unwrap(), saved);
+            let second = new_session(&client, &setup.workspace()).await?;
+            assert_ne!(first, second);
+            client.send_request(s::CloseSessionRequest::new(second)).block_task().await?;
+            client
+                .send_request(s::ResumeSessionRequest::new(first.clone(), setup.workspace()))
+                .block_task().await?;
+            assert_eq!(prompt(&client, &first, text("continue after close")).await?.stop_reason, s::StopReason::EndTurn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("remember original history"));
+    assert!(!requests[1].contains("detached prompt"));
 }
 
 #[tokio::test]
@@ -2238,7 +2274,7 @@ async fn malformed_frames_get_protocol_errors_and_the_connection_survives() {
     let v = p.call(3, "bogus/method", json!({})).await;
     assert_eq!(v["error"]["code"], -32601, "{v}");
     // a method that exists in the spec but is not advertised by this agent
-    let v = p.call(5, "session/close", json!({})).await;
+    let v = p.call(5, "session/delete", json!({})).await;
     assert_eq!(v["error"]["code"], -32601, "{v}");
     // a client-side method sent to the agent is not served either
     let v = p
