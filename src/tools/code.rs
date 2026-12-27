@@ -229,7 +229,6 @@ impl SearchFiles {
         } else {
             None
         };
-            Some(_) => return Err(ToolError::Failed(format!("`include` must be a 1-{SEARCH_MAX_PATTERN} byte file glob"))),
         let include = match args.get("include") {
             None if filenames_only => Some(compile_file_glob(pattern)?),
             None => None,
