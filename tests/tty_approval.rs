@@ -774,8 +774,14 @@ async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_availa
     pty.type_bytes(b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~");
     assert!(pty.wait_for_rendered("report end", 5));
     pty.type_bytes(b"/exit\r");
-    assert_eq!(finish(child, 10).0, Some(0));
+    let (exit, stderr) = finish(child, 10);
     let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        exit,
+        Some(0),
+        "{stderr}\nRequests: {requests:?}\n{}",
+        pty.rendered_text()
+    );
     assert_eq!(requests.len(), 1);
     assert!(
         requests[0].contains("first\\nsecond line"),

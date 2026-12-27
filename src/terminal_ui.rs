@@ -344,8 +344,13 @@ impl View {
     }
     pub(crate) async fn next(&self) -> io::Result<Option<String>> {
         loop {
-            if let Some(line) = self.tick()? {
-                return Ok(Some(line));
+            for _ in 0..64 {
+                if let Some(line) = self.tick()? {
+                    return Ok(Some(line));
+                }
+                if !event::poll(std::time::Duration::ZERO)? {
+                    break;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -438,14 +443,6 @@ impl View {
                 }
             }
             return Ok(None);
-        }
-        if !s.keyboard_visible
-            && terminal::size().is_ok_and(|(w, h)| w >= MIN_COLUMNS && h >= MIN_ROWS)
-        {
-            // A key can arrive before the resize notification. Redraw the
-            // newly visible controls before deciding whether to accept it.
-            s.draw()?;
-            s.dirty = true;
         }
         if !s.keyboard_visible {
             if let KeyEvent::Key(k) = input {
