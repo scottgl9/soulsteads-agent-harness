@@ -710,6 +710,50 @@ async fn search_files_finds_literal_matches_with_line_numbers_and_skips_symlinks
 }
 
 #[tokio::test]
+async fn search_files_filters_regex_matches_to_an_owned_file_glob() {
+    let scratch = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(calls_body(&[
+            ("literal", "search_files", r#"{"pattern":"^pub fn parse_(port|host)"}"#),
+            ("scoped", "search_files", r#"{"pattern":"^pub fn PARSE_(port|host)","regex":true,"ignore_case":true,"include":"src/**/*.rs"}"#),
+            ("basename", "search_files", r#"{"pattern":"parse_","include":"*.rs"}"#),
+            ("invalid-regex", "search_files", r#"{"pattern":"[","regex":true}"#),
+            ("invalid-glob", "search_files", r#"{"pattern":"parse_","include":"["}"#),
+        ])),
+        ok(text_body("done")),
+    ]).await;
+    let mut setup = Setup::new(scratch.path(), &server.url);
+    setup.tools = &["search_files"];
+    let workspace = setup.workspace();
+    for name in ["src/port.rs", "src/net/host.rs", "src/other.txt", "tests/fixtures.rs", "target/build.rs"] {
+        let file = workspace.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "pub fn parse_port() {}\npub fn parse_host() {}\n").unwrap();
+    }
+    let outside = scratch.path().join("outside.rs");
+    std::fs::write(&outside, "pub fn parse_port() {} // external-only\n").unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("src/link.rs")).unwrap();
+    let (engine, sink) = setup.engine();
+    run(&engine, "search owned files").await;
+    let rows = results(&sink);
+    assert!(rows[0].1.contains("no matches"), "{rows:?}");
+    for path in ["src/port.rs:1:", "src/net/host.rs:2:"] {
+        assert!(rows[1].1.contains(path), "{rows:?}");
+        assert!(rows[2].1.contains(path), "{rows:?}");
+    }
+    assert!(!rows[1].1.contains("tests/"), "{rows:?}");
+    assert!(rows[2].1.contains("tests/fixtures.rs:1:"), "{rows:?}");
+    for row in &rows[1..3] {
+        assert_eq!(row.0, "ok");
+        for unexpected in ["other.txt", "target/", "external-only", "link.rs"] {
+            assert!(!row.1.contains(unexpected), "{rows:?}");
+        }
+    }
+    assert!(rows[3].1.contains("invalid regular expression"), "{rows:?}");
+    assert!(rows[4].1.contains("invalid file glob"), "{rows:?}");
+}
+
+#[tokio::test]
 async fn new_coding_tools_are_not_offered_unless_granted() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

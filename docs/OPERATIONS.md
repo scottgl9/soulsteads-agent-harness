@@ -138,6 +138,10 @@ Grant the tools the task needs:
 - `read_file`, `list_dir`, and `search_files` inspect files. Use offset and
   length or line windows as offered by the schema. `write_file` and
   `edit_file` change files.
+- `search_files` uses literal matching by default. Set `regex = true` in the
+  tool arguments for a Rust regular expression, and use `include` to limit the
+  scan to a file glob such as `*.rs` or `src/**/*.toml`. Search results include
+  line numbers and report when the scan stops at its limits.
 - `read_batch` runs bounded searches and numbered read windows under the
   existing read/search grants and unconditional approvals. Rust selectors
   find lexical function, type, value, module, and `macro_rules!` declarations
