@@ -130,6 +130,11 @@ The conversation appears above a fixed multiline composer.
 | F2 | Expand tool activity |
 | Page Up / Page Down | Scroll the conversation |
 
+The current source build adjusts the composer and shortcut hints to the terminal
+size. If the view asks for more space, resize the terminal to resume editing.
+Use Page Down to review approval arguments, then type `yes` and press Enter to
+approve once. Esc declines the request.
+
 The timeline shows tool names and status, not their output. Approval prompts
 show complete arguments and ask for a fresh, one-time decision. Plain chat and
 piped use do not require `--tui`.

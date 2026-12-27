@@ -25,6 +25,7 @@ struct Pty {
     _slave: OwnedFd,
     out: Arc<Mutex<Vec<u8>>>,
     slave_path: String,
+    dimensions: Mutex<(usize, usize)>,
 }
 
 fn open_pty() -> Pty {
@@ -90,11 +91,28 @@ fn open_pty() -> Pty {
             _slave: OwnedFd::from_raw_fd(sfd),
             out,
             slave_path,
+            dimensions: Mutex::new((96, 28)),
         }
     }
 }
 
 impl Pty {
+    fn resize(&self, columns: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_col: columns,
+            ws_row: rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        *self.dimensions.lock().unwrap() = (columns.into(), rows.into());
+        self.out.lock().unwrap().clear();
+        // SAFETY: the fixture owns this PTY and provides a complete winsize.
+        assert_eq!(
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) },
+            0
+        );
+    }
+
     fn type_bytes(&self, s: &[u8]) {
         // SAFETY: write to our master descriptor.
         let n = unsafe { libc::write(self.master.as_raw_fd(), s.as_ptr().cast(), s.len()) };
@@ -107,7 +125,8 @@ impl Pty {
     // several cursor-positioned writes. Replay the CSI subset used by these
     // ASCII fixture screens instead of requiring contiguous wire bytes.
     fn rendered_text(&self) -> String {
-        let mut grid = vec![vec![' '; 96]; 28];
+        let (width, height) = *self.dimensions.lock().unwrap();
+        let mut grid = vec![vec![' '; width]; height];
         let mut row = 0usize;
         let mut col = 0usize;
         let bytes = self.text();
@@ -140,25 +159,25 @@ impl Pty {
                     .max(1);
                 match op {
                     Some('H' | 'f') => {
-                        row = (n - 1).min(27);
-                        col = (m - 1).min(95);
+                        row = (n - 1).min(height - 1);
+                        col = (m - 1).min(width - 1);
                     }
                     Some('A') => row = row.saturating_sub(n),
-                    Some('B') => row = (row + n).min(27),
-                    Some('C') => col = (col + n).min(95),
+                    Some('B') => row = (row + n).min(height - 1),
+                    Some('C') => col = (col + n).min(width - 1),
                     Some('D') => col = col.saturating_sub(n),
-                    Some('G') => col = (n - 1).min(95),
+                    Some('G') => col = (n - 1).min(width - 1),
                     Some('J') if params == "2" => grid.iter_mut().for_each(|line| line.fill(' ')),
-                    Some('K') => grid[row][col.min(95)..].fill(' '),
+                    Some('K') => grid[row][col.min(width - 1)..].fill(' '),
                     _ => {}
                 }
             } else if c == '\r' {
                 col = 0;
             } else if c == '\n' {
-                row = (row + 1).min(27);
+                row = (row + 1).min(height - 1);
             } else if !c.is_control() {
-                if col >= 96 {
-                    row = (row + 1).min(27);
+                if col >= width {
+                    row = (row + 1).min(height - 1);
                     col = 0;
                 }
                 grid[row][col] = c;
@@ -549,9 +568,11 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(srv.requests.lock().unwrap().len(), 5);
-    assert!(std::fs::read_to_string(&journal)
-        .unwrap()
-        .contains("Explicit continuation only."));
+    assert!(
+        std::fs::read_to_string(&journal)
+            .unwrap()
+            .contains("Explicit continuation only.")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -643,6 +664,96 @@ fn seed_tui_session(
         .join(format!("{id}.jsonl"));
     assert!(path.is_file(), "{}", path.display());
     (id, path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = std::iter::once("report start".to_owned())
+        .chain((1..24).map(|i| format!("result line {i}")))
+        .chain(std::iter::once("report end".to_owned()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let server = start(vec![ok(text_body(&report))]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let profile = setup.config_path();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &profile, &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+
+    pty.resize(24, 8);
+    assert!(pty.wait_for_rendered("Enlarge terminal", 5));
+    pty.type_bytes(b"hidden submission\r");
+    std::thread::sleep(Duration::from_millis(350));
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    pty.resize(44, 16);
+    assert!(pty.wait_for_rendered("Alt+Enter", 5));
+    pty.type_bytes(b"firstX\x7f\x1b\r\x1b[200~second line\x1b[201~\r");
+    assert!(pty.wait_for_rendered("report end", 10));
+    pty.type_bytes(b"\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
+    assert!(pty.wait_for_rendered("Earlier", 5));
+    assert!(pty.wait_for_rendered("report start", 5));
+    pty.type_bytes(b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~");
+    assert!(pty.wait_for_rendered("report end", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].contains("first\\nsecond line"),
+        "{}",
+        requests[0]
+    );
+    assert!(!requests[0].contains("hidden submission"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_narrow_restored_session_shows_arguments_before_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("seed transcript")),
+        ok(calls_body(&[(
+            "write",
+            "write_file",
+            r#"{"path":"narrow.txt","content":"verified"}"#,
+        )])),
+        ok(text_body("completed")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.grants_extra = r#"approval = { write_file = "ask" }"#;
+    let profile = setup.config_path();
+    let home = setup.home();
+    let (session, _) = seed_tui_session(&profile, &home, b"previous turn\n/exit\n");
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &profile, &home, true, true, true, Some(&session));
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.resize(28, 10);
+    assert!(pty.wait_for_rendered("Enter send", 5));
+    pty.type_bytes(b"make the edit\r");
+    assert!(pty.wait_for_rendered("Approval required", 10));
+    assert!(pty.wait_for_rendered("write_file", 5));
+    assert!(!pty.rendered_text().contains("Type yes"));
+    assert!(!setup.workspace().join("narrow.txt").exists());
+    for _ in 0..40 {
+        if pty.rendered_text().contains("Type yes, then Enter.") {
+            break;
+        }
+        pty.type_bytes(b"\x1b[6~");
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    assert!(pty.wait_for_rendered("Type yes, then Enter.", 5));
+    pty.type_bytes(b"yes\r");
+    assert!(pty.wait_for_rendered("completed", 10));
+    pty.resize(96, 28);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace().join("narrow.txt")).unwrap(),
+        "verified"
+    );
 }
 
 fn setup_cmd<'a>(d: &'a std::path::Path, url: &'a str) -> Setup<'a> {
@@ -835,7 +946,7 @@ fn terminal_safe_escapes_every_control_class_and_keeps_readable_newlines() {
 
 #[test]
 fn approval_details_show_every_argv_element_or_refuse() {
-    use soulsteads_harness::interactive::{approval_details, MAX_APPROVAL_DISPLAY};
+    use soulsteads_harness::interactive::{MAX_APPROVAL_DISPLAY, approval_details};
     use soulsteads_harness::policy::ApprovalRequest;
     let req = |args: serde_json::Value| ApprovalRequest {
         session_id: "s".into(),
@@ -1089,7 +1200,11 @@ async fn tui_config_creates_new_profile_without_sending_or_mutating_original() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_save() {
-    let d = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let srv = start(vec![ok(text_body("First profile works."))]).await;
     let home = d.path().join("new home's data");
     let profile_dir = d.path().join(".soulsteads/harness");
@@ -1113,7 +1228,6 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     assert_eq!(finish(child, 10).0, Some(0));
     assert!(srv.requests.lock().unwrap().is_empty());
     assert!(!home.exists());
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         profile_dir.metadata().unwrap().permissions().mode() & 0o777,
         0o700

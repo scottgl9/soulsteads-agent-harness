@@ -7,12 +7,12 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
+    Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Paragraph, Wrap},
-    Terminal,
 };
 use ratatui_textarea::TextArea;
 use soulsteads_harness::{
@@ -42,6 +42,8 @@ const MAX_TEXT: usize = 64 * 1024;
 const MAX_COPY_SOURCE: usize = 64 * 1024;
 const MAX_TURNS: usize = 24;
 const MAX_TOOLS: usize = 64;
+const MIN_COLUMNS: u16 = 28;
+const MIN_ROWS: u16 = 10;
 
 type Screen = Terminal<CrosstermBackend<Stderr>>;
 pub(crate) struct View(Mutex<State>);
@@ -64,6 +66,8 @@ struct State {
     command_choice: usize,
     redraw_at: std::time::Instant,
     scroll: u16,
+    viewport: Option<(u16, u16, u16)>,
+    keyboard_visible: bool,
     approval: Option<Approval>,
 }
 #[derive(Default)]
@@ -184,6 +188,8 @@ impl View {
             command_choice: 0,
             redraw_at: std::time::Instant::now(),
             scroll: 0,
+            viewport: None,
+            keyboard_visible: false,
             approval: None,
         })))
     }
@@ -345,14 +351,15 @@ impl View {
                     interrupt_process();
                     return Ok(None);
                 }
+                if k.code == KeyCode::Esc {
+                    let a = s.approval.take().unwrap();
+                    let _ = a.response.send(false);
+                    return Ok(None);
+                }
                 if !a.ready {
                     return Ok(None);
                 }
                 match k.code {
-                    KeyCode::Esc => {
-                        let a = s.approval.take().unwrap();
-                        let _ = a.response.send(false);
-                    }
                     KeyCode::PageDown if !a.at_end => {
                         a.scroll = a.scroll.saturating_add(a.step.max(1));
                         a.typed.clear();
@@ -377,6 +384,14 @@ impl View {
                         let _ = a.response.send(a.at_end && a.typed == "yes");
                     }
                     _ => {}
+                }
+            }
+            return Ok(None);
+        }
+        if !s.keyboard_visible {
+            if let KeyEvent::Key(k) = input {
+                if k.kind != KeyEventKind::Release && interrupt(k) {
+                    interrupt_process();
                 }
             }
             return Ok(None);
@@ -407,8 +422,8 @@ impl View {
                         s.editor.insert_str(" ");
                         s.command_choice = 0;
                     }
-                    KeyCode::PageUp => s.scroll = s.scroll.saturating_add(8),
-                    KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(8),
+                    KeyCode::PageUp => s.scroll = s.scroll.saturating_add(s.scroll_step()),
+                    KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(s.scroll_step()),
                     KeyCode::Enter
                         if k.modifiers
                             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
@@ -447,8 +462,10 @@ impl View {
             }
             KeyEvent::Paste(text) if text.len() <= MAX_TEXT => {
                 let len = s.editor.lines().iter().map(|l| l.len() + 1).sum::<usize>();
-                if text.len() + len <= MAX_TEXT {
-                    s.editor.insert_str(safe(&text, MAX_TEXT, true));
+                let safe_text = safe(&text, MAX_TEXT, true);
+                if safe_text.len() + len <= MAX_TEXT {
+                    s.editor.insert_str(safe_text);
+                    s.command_choice = 0;
                 }
             }
             _ => {}
@@ -488,6 +505,11 @@ fn interrupt_process() {
 }
 
 impl State {
+    fn scroll_step(&self) -> u16 {
+        self.viewport
+            .map_or(8, |(_, height, _)| height.saturating_sub(1).max(1))
+    }
+
     fn copy_latest(&self, command: &str) -> String {
         let args = command.split_whitespace().skip(1).collect::<Vec<_>>();
         let code = match args.as_slice() {
@@ -613,39 +635,69 @@ impl State {
             return Ok(());
         };
         self.dirty = false;
+        let mut approval_visible = false;
         screen.draw(|frame| {
             let area = frame.area();
-            if area.width < 28 || area.height < 10 {
-                frame.render_widget(Paragraph::new("Enlarge terminal · Ctrl-C to exit"), area);
+            self.keyboard_visible = area.width >= MIN_COLUMNS && area.height >= MIN_ROWS;
+            if !self.keyboard_visible {
+                self.viewport = None;
+                let hint = if self.approval.is_some() {
+                    "Enlarge terminal\nEsc denies this request"
+                } else {
+                    "Enlarge terminal\nCtrl-C to exit"
+                };
+                frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), area);
                 if let Some(a) = self.approval.as_mut() {
                     a.ready = false;
                     a.at_end = false;
                 }
                 return;
             }
+            let compact = area.width < 74;
+            let footer_rows =
+                u16::from(compact && area.height >= 14 && self.approval.is_none()) + 1;
+            let composer_rows =
+                (self.editor.lines().len().min(8) as u16 + 2).clamp(3, (area.height / 3).max(3));
             let [header, body, suggestions, composer, footer] = Layout::vertical([
                 Constraint::Length(if self.saved_summary.is_some() { 3 } else { 2 }),
                 Constraint::Min(1),
                 Constraint::Length(u16::from(suggestion.is_some() && self.approval.is_none())),
-                Constraint::Length(5),
-                Constraint::Length(1),
+                Constraint::Length(composer_rows),
+                Constraint::Length(footer_rows),
             ])
             .areas(area);
             let title = Line::from(vec![
                 Span::styled(
-                    "  SOULSTEADS  /  HARNESS",
+                    if compact {
+                        "  HARNESS"
+                    } else {
+                        "  SOULSTEADS  /  HARNESS"
+                    },
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("   {}", self.label), Style::default().fg(INK)),
             ]);
-            let mut header_lines = vec![title, styled(format!("  {}", self.workspace), MUTED)];
+            let workspace = if compact && self.workspace.starts_with('/') {
+                self.workspace
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| self.workspace.clone(), |name| format!("…/{name}"))
+            } else {
+                self.workspace.clone()
+            };
+            let mut header_lines = vec![title, styled(format!("  {workspace}"), MUTED)];
             if let Some(summary) = &self.saved_summary {
                 header_lines.push(styled(format!("  {summary}"), AMBER));
             }
             frame.render_widget(Paragraph::new(header_lines), header);
             if let Some(a) = self.approval.as_mut() {
-                let [details, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(4)])
-                    .areas(body.union(composer));
+                self.viewport = None;
+                let available = body.union(composer);
+                let hint_rows = available.height.saturating_sub(3).min(2);
+                let [details, hint] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(hint_rows)])
+                        .areas(available);
                 let p = Paragraph::new(a.detail.as_str())
                     .wrap(Wrap { trim: false })
                     .style(Style::default().fg(INK));
@@ -656,17 +708,22 @@ impl State {
                     .saturating_sub(height);
                 a.scroll = a.scroll.min(limit);
                 a.step = height;
-                a.at_end = a.scroll == limit;
+                approval_visible = height > 0;
+                a.at_end = approval_visible && a.scroll == limit;
                 frame.render_widget(
                     p.scroll((a.scroll, 0))
                         .block(block(" Approval required ", AMBER)),
                     details,
                 );
                 let prompt = if a.at_end {
-                    format!(
-                        "Type yes, then Enter to allow once. Enter alone denies.\n> {}",
-                        a.typed
-                    )
+                    let instructions = if compact {
+                        "Type yes, then Enter."
+                    } else {
+                        "Type yes, then Enter to allow once. Enter alone denies."
+                    };
+                    format!("{instructions}\n> {}", a.typed)
+                } else if compact {
+                    "PgDn to review arguments.".into()
                 } else {
                     "Page Down to review all arguments before approving.".into()
                 };
@@ -677,8 +734,12 @@ impl State {
                     hint,
                 );
                 frame.render_widget(
-                    Paragraph::new("  Esc deny  ·  Ctrl-C cancel turn")
-                        .style(Style::default().fg(MUTED)),
+                    Paragraph::new(if compact {
+                        "Esc deny · Ctrl-C cancel"
+                    } else {
+                        "  Esc deny  ·  Ctrl-C cancel turn"
+                    })
+                    .style(Style::default().fg(MUTED)),
                     footer,
                 );
                 return;
@@ -764,7 +825,15 @@ impl State {
                 .style(Style::default().fg(INK));
             let max = (p.line_count(body.width).min(u16::MAX as usize) as u16)
                 .saturating_sub(body.height);
+            if self.scroll > 0 {
+                if let Some((width, height, previous_max)) = self.viewport {
+                    if body.width == width && body.height == height {
+                        self.scroll = max.saturating_sub(previous_max.saturating_sub(self.scroll));
+                    }
+                }
+            }
             self.scroll = self.scroll.min(max);
+            self.viewport = Some((body.width, body.height, max));
             if let Some(row) = marker {
                 let start = max - self.scroll;
                 if row < start || row >= start.saturating_add(body.height) {
@@ -783,7 +852,13 @@ impl State {
             }
             frame.render_widget(&self.editor, composer);
             let hints = "  Enter send · F2 activity · F3/F4 turn · PgUp/PgDn scroll · /help";
-            let footer_text = if !self.session.is_empty() && footer.width >= 96 {
+            let footer_text = if self.scroll > 0 && compact {
+                "Earlier · PgDn for latest".into()
+            } else if compact && footer.height > 1 {
+                "Enter send · Alt+Enter ↵\nPgUp/PgDn scroll · /help".into()
+            } else if compact {
+                "Enter send · /help".into()
+            } else if !self.session.is_empty() && footer.width >= 96 {
                 format!(
                     "{hints} · {}",
                     self.session.chars().take(8).collect::<String>()
@@ -797,6 +872,10 @@ impl State {
             );
         })?;
         if let Some(a) = self.approval.as_mut() {
+            if !approval_visible {
+                a.ready = false;
+                return Ok(());
+            }
             if !a.ready {
                 // Drop any pending type-ahead on the transition to approval.
                 // Don't arm until the prior input queue is empty.
