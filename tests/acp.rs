@@ -1309,6 +1309,116 @@ async fn sessions_per_connection_are_capped_with_a_protocol_error() {
 }
 
 #[tokio::test]
+async fn acp_fork_preserves_context_and_title_updates_stay_with_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("Original answer")),
+        ok(text_body("Child answer")),
+        ok(text_body("Parent answer")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let recorder = Rec::new(Perm::Allow);
+    let ids = Arc::new(Mutex::new(None));
+    let output = ids.clone();
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            let init = init(&client).await;
+            assert!(init.agent_capabilities.session_capabilities.fork.is_some());
+            assert!(init.agent_capabilities.session_capabilities.title.is_some());
+            let parent = new_session(&client, &setup.workspace()).await?;
+            prompt(&client, &parent, text("parent-only setup")).await?;
+            client.send_request(s::CloseSessionRequest::new(second)).block_task().await?;
+            let source = std::fs::read(setup.session_path(&parent)).unwrap();
+            let title = client
+                .send_request(s::SetSessionTitleRequest::new(
+                    parent.clone(),
+                    "  Original review  ",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(title.title, "Original review");
+            assert!(client
+                .send_request(s::SetSessionTitleRequest::new(
+                    parent.clone(),
+                    "invalid\nsecond line",
+                ))
+                .block_task()
+                .await
+                .is_err());
+            let narrower = setup.workspace().join("narrower");
+            std::fs::create_dir(&narrower).unwrap();
+            assert!(client
+                .send_request(s::ForkSessionRequest::new(parent.clone(), narrower,))
+                .block_task()
+                .await
+                .is_err());
+            let fork = client
+                .send_request(s::ForkSessionRequest::new(
+                    parent.clone(),
+                    setup.workspace(),
+                ))
+                .block_task()
+                .await?;
+            let child = fork.session_id.0.to_string();
+            assert_ne!(parent, child);
+            assert_eq!(std::fs::read(setup.session_path(&parent)).unwrap(), source);
+            let forked = std::fs::read_to_string(setup.session_path(&child)).unwrap();
+            assert!(forked.contains("session_forked") && forked.contains("parent-only setup"));
+            assert!(!forked.contains("tool_attempt"));
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+            client
+                .send_request(s::SetSessionTitleRequest::new(
+                    child.clone(),
+                    "Child review",
+                ))
+                .block_task()
+                .await?;
+            prompt(&client, &child, text("child branch only")).await?;
+            prompt(&client, &parent, text("parent continuation")).await?;
+            *output.lock().unwrap() = Some((parent, child));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (parent, child) = ids.lock().unwrap().take().unwrap();
+
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            init(&client).await;
+            assert!(client
+                .send_request(s::SetSessionTitleRequest::new(
+                    child.clone(),
+                    "Unattached rename",
+                ))
+                .block_task()
+                .await
+                .is_err());
+            let listing = client
+                .send_request(s::ListSessionsRequest::new().cwd(setup.workspace()))
+                .block_task()
+                .await?;
+            for (sid, title) in [(&parent, "Original review"), (&child, "Child review")] {
+                assert_eq!(
+                    listing
+                        .sessions
+                        .iter()
+                        .find(|row| row.session_id.0.as_ref() == sid.as_str())
+                        .and_then(|row| row.title.as_deref()),
+                    Some(title),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].contains("parent-only setup") && requests[1].contains("child branch only"));
+    assert!(!requests[2].contains("child branch only") && !requests[2].contains("Child answer"));
+}
+
+#[tokio::test]
 async fn close_releases_a_slot_and_preserves_the_session_for_resume() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![ok(text_body("first")), ok(text_body("continued"))]).await;

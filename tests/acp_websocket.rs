@@ -431,6 +431,55 @@ async fn websocket_replays_large_history_in_order_and_releases_interrupted_load(
 }
 
 #[tokio::test]
+async fn websocket_fork_and_title_require_the_source_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![
+        ok(text_body("source reply")),
+        ok(text_body("fork reply")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &provider.url);
+    let service = Service::start(&setup, None).await;
+    let mut owner = service.peer().await;
+    let mut other = service.peer().await;
+    owner.init().await;
+    other.init().await;
+    let sid = owner.new_session(&setup.workspace()).await;
+    owner
+        .send(prompt(3, &sid, "source context for own workspace"))
+        .await;
+    assert_eq!(owner.response(3).await["result"]["stopReason"], "end_turn");
+    let fork = json!({"sessionId":sid,"cwd":setup.workspace(),"mcpServers":[]});
+    let title = json!({"sessionId":sid,"title":"Owner sees this title"});
+    assert!(other.call(3, "session/fork", fork.clone()).await["error"].is_object());
+    assert!(other.call(4, "session/set_title", title.clone()).await["error"].is_object());
+    assert_eq!(
+        owner.call(4, "session/set_title", title).await["result"]["title"],
+        "Owner sees this title"
+    );
+    let result = owner.call(5, "session/fork", fork).await;
+    let child = result["result"]["sessionId"]
+        .as_str()
+        .expect("owner can fork");
+    assert_ne!(child, sid);
+    assert!(other
+        .call(
+            5,
+            "session/resume",
+            json!({"sessionId":child,"cwd":setup.workspace()})
+        )
+        .await["error"]
+        .is_object());
+    owner.send(prompt(6, child, "branch continuation")).await;
+    assert_eq!(owner.response(6).await["result"]["stopReason"], "end_turn");
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("source context for own workspace"));
+    drop(requests);
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn websocket_reports_rejected_batches_and_keeps_message_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;

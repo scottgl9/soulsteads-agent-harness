@@ -922,6 +922,61 @@ impl SessionStore {
         Ok(out)
     }
 
+    pub(crate) fn title(&self, session_id: &str) -> Result<Option<String>, HarnessError> {
+        let path = self.path(session_id)?.with_extension("title");
+        let file = match crate::private::open_read(&self.home, &path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        crate::config::require_single_link(&file.metadata()?, "session title")
+            .map_err(HarnessError::SessionInvalid)?;
+        let mut title = String::new();
+        file.take(241).read_to_string(&mut title)?;
+        validate_title(&title)?;
+        Ok(Some(title))
+    }
+
+    pub(crate) fn set_title(
+        &self,
+        session_id: &str,
+        workspace: &Path,
+        title: &str,
+    ) -> Result<(), HarnessError> {
+        validate_title(title)?;
+        let path = self.path(session_id)?.with_extension("title");
+        let _lock = self.lock(session_id)?;
+        let snapshot = self.display_snapshot(session_id)?;
+        if !snapshot.state.grants_recorded
+            || snapshot.state.grants_workspace.as_deref().map(Path::new) != Some(workspace)
+            || snapshot.state.open_run.is_some()
+            || snapshot.state.torn_tail.is_some()
+            || snapshot.state.unterminated_tail
+        {
+            return Err(HarnessError::SessionInvalid(
+                "session workspace or journal is unavailable for title changes".into(),
+            ));
+        }
+        if self.title(session_id)?.as_deref() == Some(title) {
+            return Ok(());
+        }
+        let temporary = self
+            .dir
+            .join(format!(".title-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = crate::private::create_new(&self.home, &temporary, false)?;
+        let result = (|| {
+            file.write_all(title.as_bytes())?;
+            file.sync_all()?;
+            crate::private::rename_replace(&self.home, &temporary, &path)?;
+            crate::private::sync_dir(&self.home, &self.dir)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            crate::private::remove_quiet(&self.home, &temporary);
+        }
+        result
+    }
+
     /// Read the headers and first saved prompts of up to 64 recent journals.
     /// Listing is advisory. Opening one still checks its whole snapshot.
     pub fn recent_sessions(&self) -> Result<RecentSessions, HarnessError> {
@@ -993,17 +1048,19 @@ impl SessionStore {
             if agent_id != self.agent_id || session_id != id {
                 continue;
             }
-            let title = lines.find_map(|line| {
-                if let Ok(Some(Line {
-                    record: Record::UserMessage { content, .. },
-                    ..
-                })) = decode_line(line, 0)
-                {
-                    let line = content.lines().find(|line| !line.trim().is_empty())?.trim();
-                    Some(line[..line.floor_char_boundary(line.len().min(240))].to_string())
-                } else {
-                    None
-                }
+            let title = self.title(&id).ok().flatten().or_else(|| {
+                lines.find_map(|line| {
+                    if let Ok(Some(Line {
+                        record: Record::UserMessage { content, .. },
+                        ..
+                    })) = decode_line(line, 0)
+                    {
+                        let line = content.lines().find(|line| !line.trim().is_empty())?.trim();
+                        Some(line[..line.floor_char_boundary(line.len().min(240))].to_string())
+                    } else {
+                        None
+                    }
+                })
             });
             sessions.push(RecentSession {
                 id,
@@ -1407,6 +1464,22 @@ impl SessionStore {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
+}
+
+pub(crate) fn validate_title(title: &str) -> Result<(), HarnessError> {
+    if title.is_empty()
+        || title.len() > 240
+        || title.trim() != title
+        || title.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(HarnessError::SessionInvalid(
+            "session title must be 1–240 bytes of plain single-line text".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_stored_image(image: &crate::image::ImageRef, why: &str) -> HarnessError {

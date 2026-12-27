@@ -1220,11 +1220,102 @@ impl Shared {
                 let cursor = crate::image::base64_encode(&cursor);
                 return Ok(s::ListSessionsResponse::new(sessions).next_cursor(cursor));
             }
-            // No stored title and no atomic activity timestamp in inspect.
-            // Leave optional metadata unset instead of using filesystem times.
-            sessions.push(s::SessionInfo::new(state.session_id, cwd));
+            let title = store.title(sid).ok().flatten();
+            sessions.push(s::SessionInfo::new(state.session_id, cwd).title(title));
         }
         Ok(s::ListSessionsResponse::new(sessions))
+    }
+
+    fn fork_session(
+        &self,
+        req: &s::ForkSessionRequest,
+    ) -> Result<s::ForkSessionResponse, acp::Error> {
+        self.require_init()?;
+        let (workspace, client) = self.check_session_params(
+            &req.cwd,
+            &req.additional_directories,
+            &req.mcp_servers,
+            req.system_prompt.is_some(),
+        )?;
+        let sid: &str = &req.session_id.0;
+        let mut attachments = self
+            .remote
+            .as_ref()
+            .map(|remote| (remote, remote.scope.attachments.lock().unwrap()));
+        if let Some((remote, owners)) = &attachments {
+            if owners.get(sid) != Some(&remote.id) || remote.wire.cancel.is_cancelled() {
+                return Err(invalid_params(
+                    "attach the source session on this connection before forking",
+                ));
+            }
+        }
+        if self.pending_load.lock().unwrap().as_deref() == Some(sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
+        let parent = self.sessions.lock().unwrap().get(sid).cloned();
+        let engine = self.engine_for(&workspace, &client, Arc::new(NullSink), None, None)?;
+        let child = Session::new(workspace, client, None);
+        let placeholder = format!("pending-{}", uuid::Uuid::new_v4());
+        self.reserve(&placeholder, child.clone())?;
+        let fork = (|| {
+            let active = parent
+                .as_ref()
+                .map(|session| session.active.lock().unwrap());
+            if parent
+                .as_ref()
+                .is_some_and(|session| session.closing.load(Ordering::Acquire))
+                || active.as_ref().is_some_and(|turn| turn.is_some())
+            {
+                return Err(invalid_params(
+                    "cannot fork a closing session or one with work in flight",
+                ));
+            }
+            if let Some(parent) = &parent {
+                *child.model.lock().unwrap() = parent.model.lock().unwrap().clone();
+            }
+            engine.fork_session(sid, None).map_err(|e| map_harness(&e))
+        })();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.remove(&placeholder);
+        let (id, _) = fork?;
+        if let Some((remote, owners)) = &mut attachments {
+            owners.insert(id.clone(), remote.id);
+        }
+        let response = s::ForkSessionResponse::new(id.clone())
+            .config_options(self.model_options(child.model.lock().unwrap().as_deref()));
+        sessions.insert(id, child);
+        Ok(response)
+    }
+
+    fn set_session_title(
+        &self,
+        req: &s::SetSessionTitleRequest,
+    ) -> Result<s::SetSessionTitleResponse, acp::Error> {
+        self.require_init()?;
+        let sid: &str = &req.session_id.0;
+        let title = req.title.trim();
+        crate::journal::validate_title(title).map_err(|error| invalid_params(error.to_string()))?;
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| invalid_params("attach the session on this connection first"))?;
+        if self.pending_load.lock().unwrap().as_deref() == Some(sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
+        let active = session.active.lock().unwrap();
+        if active.is_some() || session.closing.load(Ordering::Acquire) {
+            return Err(invalid_params(
+                "cannot retitle a closing session or one with work in flight",
+            ));
+        }
+        let store = SessionStore::new(&self.home, &self.loaded.config.agent.id);
+        store
+            .set_title(sid, &session.workspace, title)
+            .map_err(|e| map_harness(&e))?;
+        Ok(s::SetSessionTitleResponse::new(title))
     }
 
     /// Admit a journal-backed session with its recorded grants. Only load
@@ -1706,6 +1797,8 @@ fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::In
             s::SessionCapabilities::new()
                 .list(s::SessionListCapabilities::new())
                 .resume(s::SessionResumeCapabilities::new())
+                .fork(s::SessionForkCapabilities::new())
+                .title(s::SessionTitleCapabilities::new())
                 .close(s::SessionCloseCapabilities::new()),
         )
         .prompt_capabilities(s::PromptCapabilities::new().image(vision))
@@ -1851,6 +1944,8 @@ async fn serve_connection(
     );
     let model_control = shared.clone();
     let close_control = shared.clone();
+    let fork_control = shared.clone();
+    let title_control = shared.clone();
     let result = Agent
         .v1()
         .on_receive_request(
@@ -1908,6 +2003,18 @@ async fn serve_connection(
         .on_receive_request(
             async move |req: s::ListSessionsRequest, responder, _cx| {
                 responder.respond_with_result(s7.list_sessions(&req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::ForkSessionRequest, responder, _cx| {
+                responder.respond_with_result(fork_control.fork_session(&req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::SetSessionTitleRequest, responder, _cx| {
+                responder.respond_with_result(title_control.set_session_title(&req))
             },
             acp::on_receive_request!(),
         )
