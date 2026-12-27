@@ -142,6 +142,11 @@ Grant the tools the task needs:
   tool arguments for a Rust regular expression, and use `include` to limit the
   scan to a file glob such as `*.rs` or `src/**/*.toml`. Search results include
   line numbers and report when the scan stops at its limits.
+- For filename discovery, set `filenames_only = true` and give a glob in
+  `pattern`, such as `src/**/*.rs`. Results are workspace-relative paths.
+  The scan uses metadata, so matching large or binary files can appear.
+  Hidden entries, skipped build directories, symlinks, hard links, and
+  special files stay outside the recursive results.
 - `read_batch` runs bounded searches and numbered read windows under the
   existing read/search grants and unconditional approvals. Rust selectors
   find lexical function, type, value, module, and `macro_rules!` declarations

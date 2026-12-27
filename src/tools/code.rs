@@ -29,6 +29,8 @@ const BATCH_WINDOW_BYTES: usize = 1024;
 /// Directory names never descended into by a recursive search (they can be
 /// searched by naming them as `path`). Hidden entries (`.git`, ...) likewise.
 const SEARCH_SKIP_DIRS: &[&str] = &["target", "node_modules"];
+#[allow(clippy::unnecessary_cast)] // mode_t differs between supported platforms.
+const REGULAR_MODE: u32 = libc::S_IFREG as u32;
 
 pub struct EditFile(pub Arc<Workspace>);
 pub struct SearchFiles(pub Arc<Workspace>);
@@ -165,12 +167,13 @@ impl Tool for SearchFiles {
         "search_files"
     }
     fn description(&self) -> &'static str {
-        "Search text inside the workspace for a literal string, or a regular expression when `regex` is true. Optionally filter filenames with `include` (such as `*.rs` or `src/**/*.toml`). Returns `path:line: text` lines. Recursive from `path` (default the root); hidden directories, `target` and `node_modules` are skipped unless named as `path`; symlinks are never followed."
+        "Search workspace text literally or with a regular expression. With `filenames_only` true, interpret `pattern` as a glob (such as `*.rs` or `src/**/*.toml`) and return matching paths without reading file contents. Otherwise, `include` can filter files and results include line and text. Hidden entries, `target` and `node_modules` are skipped unless explicitly selected by `path`; symlinks are never followed."
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "pattern":{"type":"string","description":"Text to find on a single line"},
+            "pattern":{"type":"string","description":"Text to find on one line, or a filename glob with filenames_only"},
             "path":{"type":"string","description":"File or directory relative to the workspace root (default \".\")"},
+            "filenames_only":{"type":"boolean","description":"Match paths by glob without reading file contents (default false)"},
             "regex":{"type":"boolean","description":"Interpret pattern as a Rust regular expression (default false)"},
             "include":{"type":"string","description":"File glob relative to the workspace root; a glob without a slash matches a file name at any depth"},
             "ignore_case":{"type":"boolean"},
@@ -206,8 +209,16 @@ impl SearchFiles {
             Some(Value::String(s)) => s.as_str(),
             Some(_) => return Err(ToolError::Failed("`path` must be a string".into())),
         };
+        let filenames_only = args.get("filenames_only").and_then(Value::as_bool) == Some(true);
         let ignore_case = matches!(args.get("ignore_case"), Some(Value::Bool(true)));
-        let regex = if args.get("regex").and_then(Value::as_bool) == Some(true) {
+        let use_regex = args.get("regex").and_then(Value::as_bool) == Some(true);
+        if filenames_only && (use_regex || ignore_case || args.get("include").is_some()) {
+            return Err(ToolError::Failed(
+                "filenames_only uses one glob in pattern; omit regex, ignore_case and include"
+                    .into(),
+            ));
+        }
+        let regex = if use_regex {
             let regex = regex::RegexBuilder::new(pattern)
                 .case_insensitive(ignore_case)
                 .size_limit(1 << 20)
@@ -218,17 +229,18 @@ impl SearchFiles {
         } else {
             None
         };
+            Some(_) => return Err(ToolError::Failed(format!("`include` must be a 1-{SEARCH_MAX_PATTERN} byte file glob"))),
         let include = match args.get("include") {
+            None if filenames_only => Some(compile_file_glob(pattern)?),
             None => None,
             Some(Value::String(glob)) if !glob.is_empty() && glob.len() <= SEARCH_MAX_PATTERN => {
-                let matcher = globset::GlobBuilder::new(glob)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|error| ToolError::Failed(format!("invalid file glob: {error}")))?
-                    .compile_matcher();
-                Some((matcher, !glob.contains('/')))
+                Some(compile_file_glob(glob)?)
             }
-            Some(_) => return Err(ToolError::Failed(format!("`include` must be a 1-{SEARCH_MAX_PATTERN} byte file glob"))),
+            Some(_) => {
+                return Err(ToolError::Failed(format!(
+                    "`include` must be a 1-{SEARCH_MAX_PATTERN} byte file glob"
+                )))
+            }
         };
         let max_results = args
             .get("max_results")
@@ -245,6 +257,7 @@ impl SearchFiles {
             ignore_case,
             regex,
             include,
+            filenames_only,
             max_results,
             entries_left: SEARCH_MAX_ENTRIES,
             cancel: Some(cancel),
@@ -252,15 +265,19 @@ impl SearchFiles {
         };
         self.scan(&ws.relative(start)?, &mut st)?;
         let mut text = if st.hits.is_empty() {
-            format!("no matches for {pattern:?} ({} files searched)", st.files)
+            if filenames_only {
+                format!("no paths match {pattern:?}")
+            } else {
+                format!("no matches for {pattern:?} ({} files searched)", st.files)
+            }
         } else {
             st.hits.join("\n")
         };
         let mut notes = vec![];
         if st.capped {
             notes.push(format!(
-                "stopped early (limits: {} results, {SEARCH_MAX_FILES} files, {SEARCH_MAX_ENTRIES} entries)",
-                st.max_results
+                "stopped early (limits: {} results, {SEARCH_MAX_FILES} files, {SEARCH_MAX_ENTRIES} entries{})",
+                st.max_results, if filenames_only { ", 64 KiB paths" } else { "" },
             ));
         }
         if st.skipped_large > 0 {
@@ -317,7 +334,12 @@ impl SearchFiles {
     fn scan(&self, rel: &Path, state: &mut SearchState<'_>) -> Result<(), ToolError> {
         let ws = &self.0;
         state.check_cancel()?;
-        if !super::fs::is_root(rel) && ws.base().is_regular_file(rel) {
+        if !super::fs::is_root(rel)
+            && ws
+                .base()
+                .stat_nofollow(rel)
+                .is_ok_and(|(kind, _)| kind == REGULAR_MODE)
+        {
             return state.search_file(ws, rel);
         }
         // Breadth-first, sorted: deterministic when the directory fits the scan.
@@ -369,7 +391,7 @@ impl SearchFiles {
                             break 'walk;
                         }
                         state.search_file(ws, &child)?;
-                        if state.hit_count() >= state.max_results {
+                        if state.capped || state.hit_count() >= state.max_results {
                             state.capped = true;
                             break 'walk;
                         }
@@ -405,6 +427,8 @@ struct SearchState<'a> {
     ignore_case: bool,
     regex: Option<regex::Regex>,
     include: Option<(globset::GlobMatcher, bool)>,
+    filenames_only: bool,
+    path_bytes: usize,
     max_results: usize,
     entries_left: usize,
     cancel: Option<&'a CancellationToken>,
@@ -432,6 +456,9 @@ impl SearchState<'_> {
     }
 
     fn search_file(&mut self, ws: &Workspace, rel: &Path) -> Result<(), ToolError> {
+        if self.filenames_only {
+            self.files += 1;
+        }
         if let Some((matcher, basename_only)) = &self.include {
             let candidate = if *basename_only {
                 rel.file_name().map(Path::new).unwrap_or(rel)
@@ -441,6 +468,27 @@ impl SearchState<'_> {
             if !matcher.is_match(candidate) {
                 return Ok(());
             }
+        }
+        if self.filenames_only {
+            let path = rel.strip_prefix(".").unwrap_or(rel);
+            if let Some(text) = path
+                .to_str()
+                .filter(|text| !text.chars().any(char::is_control))
+            {
+                if ws
+                    .base()
+                    .stat_nofollow(rel)
+                    .is_ok_and(|(mode, links)| mode == REGULAR_MODE && links == 1)
+                {
+                    if self.path_bytes + text.len() + 1 > 64 * 1024 {
+                        self.capped = true;
+                    } else {
+                        self.path_bytes += text.len() + 1;
+                        self.hits.push(text.to_owned());
+                    }
+                }
+            }
+            return Ok(());
         }
         let declaration = self.batch.as_ref().and_then(|batch| match batch.query {
             WindowQuery::Rust(kind, name) => Some((kind, name)),
@@ -540,6 +588,15 @@ impl SearchState<'_> {
         }
         Ok(())
     }
+}
+
+fn compile_file_glob(glob: &str) -> Result<(globset::GlobMatcher, bool), ToolError> {
+    let matcher = globset::GlobBuilder::new(glob)
+        .literal_separator(true)
+        .build()
+        .map_err(|error| ToolError::Failed(format!("invalid file glob: {error}")))?
+        .compile_matcher();
+    Ok((matcher, !glob.contains('/')))
 }
 
 fn numbered_window(

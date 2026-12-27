@@ -779,3 +779,67 @@ async fn new_coding_tools_are_not_offered_unless_granted() {
     assert_eq!(results(&sink)[0].0, "denied");
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "a\n");
 }
+
+#[tokio::test]
+async fn filename_globs_do_not_read_contents_or_follow_non_regular_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![
+        ok(calls_body(&[
+            (
+                "paths",
+                "search_files",
+                r#"{"pattern":"src/**/*.rs","filenames_only":true}"#,
+            ),
+            (
+                "limited",
+                "search_files",
+                r#"{"pattern":"*.rs","filenames_only":true,"max_results":1}"#,
+            ),
+            (
+                "escape",
+                "search_files",
+                r#"{"pattern":"*","path":"../","filenames_only":true}"#,
+            ),
+        ])),
+        ok(text_body("Done")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir.path(), &provider.url);
+    setup.tools = &["search_files"];
+    let workspace = setup.workspace();
+    for name in [
+        "src/main.rs",
+        "src/nested/large.rs",
+        "target/build.rs",
+        "src/.hidden.rs",
+    ] {
+        let file = workspace.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"private marker\0not UTF-8 data").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(workspace.join("src/nested/large.rs"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    let external = dir.path().join("outside.rs");
+    std::fs::write(&external, "external marker").unwrap();
+    std::fs::hard_link(&external, workspace.join("src/alias.rs")).unwrap();
+    std::os::unix::fs::symlink(&external, workspace.join("src/link.rs")).unwrap();
+    let (engine, sink) = setup.engine();
+    run(&engine, "Find file names only").await;
+    let rows = results(&sink);
+    assert_eq!(
+        rows[0],
+        ("ok".into(), "src/main.rs\nsrc/nested/large.rs".into())
+    );
+    assert!(rows[1].1.starts_with("src/main.rs\n[stopped early"));
+    assert_ne!(rows[2].0, "ok");
+    assert!(!provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request.contains("private marker")));
+}
