@@ -2286,6 +2286,13 @@ async fn malformed_oversize_and_hostile_tool_definitions_are_rejected_or_bounded
         rejected.iter().any(|n| n.starts_with("xxxx")),
         "{rejected:?}"
     );
+    let schema_notice = r.schema_limit_notes().collect::<Vec<_>>();
+    assert_eq!(schema_notice.len(), 1);
+    assert!(schema_notice[0].starts_with("MCP srv/huge_schema: inputSchema exceeds"));
+    assert!(schema_notice[0].contains(&format!(
+        "configured {} bytes",
+        l.config.limits.mcp_max_schema_bytes
+    )));
     assert!(!r
         .tools_exposed
         .iter()

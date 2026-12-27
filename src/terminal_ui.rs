@@ -305,10 +305,7 @@ impl View {
     }
     pub(crate) fn notice(&self, text: String) {
         let mut s = self.0.lock().unwrap();
-        s.notices.push_back(safe(&text, 8192, true));
-        if s.notices.len() > 8 {
-            s.notices.pop_front();
-        }
+        s.push_notice(&text);
         s.dirty = true;
     }
     pub(crate) fn begin_turn(&self, text: &str) {
@@ -522,10 +519,7 @@ impl View {
                         s.command_choice = 0;
                         if text.split_whitespace().next() == Some("/copy") {
                             let note = s.copy_latest(&text);
-                            s.notices.push_back(note);
-                            if s.notices.len() > 8 {
-                                s.notices.pop_front();
-                            }
+                            s.push_notice(&note);
                             return Ok(None);
                         }
                         return Ok(Some(text));
@@ -586,6 +580,13 @@ fn interrupt_process() {
 }
 
 impl State {
+    fn push_notice(&mut self, text: &str) {
+        self.notices.push_back(safe(text, 8192, true));
+        if self.notices.len() > 8 {
+            self.notices.pop_front();
+        }
+    }
+
     fn scroll_step(&self) -> u16 {
         self.viewport
             .map_or(8, |(_, height, _)| height.saturating_sub(1).max(1))
@@ -999,6 +1000,11 @@ impl EventSink for View {
         s.dirty = true;
         if let Event::SessionStarted { .. } = &env.event {
             s.session = safe(&env.session_id, 80, false);
+        }
+        if let Event::McpServer { report } = &env.event {
+            for note in report.schema_limit_notes().take(3) {
+                s.push_notice(&note);
+            }
         }
         let Some(t) = s.current.as_mut() else {
             return;

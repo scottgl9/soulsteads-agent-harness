@@ -76,6 +76,20 @@ changed and no real account is required. Supply the commit used to build
 the binary, not the fixture branch's commit if they differ; the script
 reports both the supplied source pin and measured binary/input digests.
 
+To use an existing approved local endpoint, replace the `--llama-server`
+and `--gguf` arguments with `--provider-base-url http://127.0.0.1:8000/v1`
+and `--model YOUR_MODEL`. Add `--verify-mcp` to check a disposable keyed
+Workboard server before the recovery run. That check verifies the default
+schema rejection, admission at the measured byte limit, and the absence
+of the temporary Workboard key in provider requests. A local synthetic
+reply terminates each discovery check. The recovery tool call still uses
+the selected real model.
+
+In a real Qwen terminal run, Harness showed Workboard's 35,930-byte schema
+above its 16,384-byte limit. At the measured limit, the operator approved
+one `issue_get` and checked the synthetic result. The fixture issue
+retained its original revision and contents.
+
 Use the JSON receipt as the manual-resume H0 baseline for roadmap #97.
 The disposable reviewer hashes the artifact independently and rejects a
 same-named, plausible but byte-different file. Workboard rejects a stale

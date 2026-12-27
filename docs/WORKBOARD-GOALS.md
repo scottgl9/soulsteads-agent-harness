@@ -95,8 +95,10 @@ the configured connection directly. When an authorized correction resumes,
 Harness gives guidance for loading the bound tool again under the current
 approval policy. It identifies a required approval or a denied selector
 when applicable. Selection and approval still use the normal tool path.
-If Workboard advertises its expanded
-schema, set `mcp_max_schema_bytes = 32768` in `[limits]` to admit it locally.
+If the terminal reports a Workboard schema over budget, check the received
+and configured byte counts in the message. For example, Workboard v0.5.0
+advertises a 35,930-byte schema. Set `mcp_max_schema_bytes = 65536` in
+`[limits]` for that catalog and restart Harness with the reviewed profile.
 Before correction inference, the Harness asks the bound origin for the
 writer's active identity using the existing session endpoint. It also reads
 the same current issue and review from the bound MCP server before allowing

@@ -358,6 +358,9 @@ impl EventSink for TextSink {
                 if let Some(issue) = report.catalog_issue {
                     say!("[mcp] {}: {issue}", report.server);
                 }
+                for note in report.schema_limit_notes().take(3) {
+                    say!("{note}");
+                }
             }
             Event::SkillsDiscovered {
                 skills,

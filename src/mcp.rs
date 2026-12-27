@@ -136,6 +136,18 @@ pub struct McpReport {
     pub tool_set_sha256: String,
 }
 
+const SCHEMA_LIMIT_REJECTION: &str = "inputSchema exceeds limits.mcp_max_schema_bytes";
+
+impl McpReport {
+    /// Show the measured schema budget failures without including schema text.
+    pub fn schema_limit_notes(&self) -> impl Iterator<Item = String> + '_ {
+        self.tools_rejected
+            .iter()
+            .filter(|tool| tool.reason.starts_with(SCHEMA_LIMIT_REJECTION))
+            .map(|tool| format!("MCP {}/{}: {}", self.server, tool.name, tool.reason))
+    }
+}
+
 /// Full names of tools the server offers but policy denies (never shown).
 type DeniedNames = Vec<String>;
 
@@ -2033,9 +2045,13 @@ fn build_entries(
             );
             continue;
         }
-        if schema.to_string().len() > limits.mcp_max_schema_bytes {
+        let schema_bytes = schema.to_string().len();
+        if schema_bytes > limits.mcp_max_schema_bytes {
             reject(
-                "inputSchema exceeds limits.mcp_max_schema_bytes",
+                &format!(
+                    "{SCHEMA_LIMIT_REJECTION} ({schema_bytes} bytes, configured {} bytes)",
+                    limits.mcp_max_schema_bytes
+                ),
                 &mut rejected,
             );
             continue;
