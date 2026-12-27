@@ -655,6 +655,19 @@ pub struct SessionStore {
     single_link: bool,
 }
 
+/// Small read-only preview for the local session picker.
+pub struct RecentSession {
+    pub id: String,
+    pub model: String,
+    pub title: Option<String>,
+    pub modified: std::time::SystemTime,
+}
+
+pub struct RecentSessions {
+    pub sessions: Vec<RecentSession>,
+    pub limited: bool,
+}
+
 pub fn valid_session_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
@@ -907,6 +920,99 @@ impl SessionStore {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Read the headers and first saved prompts of up to 64 recent journals.
+    /// Listing is advisory. Opening one still checks its whole snapshot.
+    pub fn recent_sessions(&self) -> Result<RecentSessions, HarnessError> {
+        const MAX_ENTRIES: usize = 4096;
+        const MAX_SESSIONS: usize = 64;
+        const MAX_PREVIEWS: usize = 128;
+        const MAX_PREFIX: u64 = 64 * 1024;
+        let names = match crate::private::list_names_bounded(&self.home, &self.dir, MAX_ENTRIES + 1)
+        {
+            Ok(names) => names,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        let mut candidates = Vec::new();
+        let mut limited = names.len() > MAX_ENTRIES;
+        for name in names.into_iter().take(MAX_ENTRIES) {
+            let Some(id) = name
+                .strip_suffix(".jsonl")
+                .filter(|id| valid_session_id(id))
+            else {
+                continue;
+            };
+            let Ok(file) = crate::private::open_read(&self.home, &self.path(id)?) else {
+                continue;
+            };
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if crate::config::require_single_link(&metadata, "session journal").is_err() {
+                continue;
+            }
+            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((modified, id.to_owned()));
+        }
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        limited |= candidates.len() > MAX_PREVIEWS;
+        let mut sessions = Vec::new();
+        for (modified, id) in candidates.into_iter().take(MAX_PREVIEWS) {
+            if sessions.len() == MAX_SESSIONS {
+                limited = true;
+                break;
+            }
+            let Ok(file) = crate::private::open_read(&self.home, &self.path(&id)?) else {
+                continue;
+            };
+            if crate::config::require_single_link(&file.metadata()?, "session journal").is_err() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.take(MAX_PREFIX).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let mut lines = bytes
+                .split_inclusive(|byte| *byte == b'\n')
+                .take_while(|line| line.ends_with(b"\n"));
+            let Some(Ok(Some(Line {
+                record:
+                    Record::SessionStarted {
+                        agent_id,
+                        session_id,
+                        model,
+                        ..
+                    },
+                ..
+            }))) = lines.next().map(|line| decode_line(line, 0))
+            else {
+                continue;
+            };
+            if agent_id != self.agent_id || session_id != id {
+                continue;
+            }
+            let title = lines.find_map(|line| {
+                if let Ok(Some(Line {
+                    record: Record::UserMessage { content, .. },
+                    ..
+                })) = decode_line(line, 0)
+                {
+                    let line = content.lines().find(|line| !line.trim().is_empty())?.trim();
+                    Some(line[..line.floor_char_boundary(line.len().min(240))].to_string())
+                } else {
+                    None
+                }
+            });
+            sessions.push(RecentSession {
+                id,
+                model,
+                title,
+                modified,
+            });
+        }
+        Ok(RecentSessions { sessions, limited })
     }
 
     /// The rename step of `create` (test builds can run a hook just before it).

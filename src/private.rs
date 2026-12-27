@@ -196,9 +196,13 @@ pub fn is_file(home: &Path, path: &Path) -> bool {
 /// Names of the entries of directory `dir` beneath `home` (symlinks are listed
 /// as names, never followed; a symlinked `dir` itself is an error).
 pub fn list_names(home: &Path, dir: &Path) -> io::Result<Vec<String>> {
+    list_names_bounded(home, dir, usize::MAX)
+}
+
+pub(crate) fn list_names_bounded(home: &Path, dir: &Path, limit: usize) -> io::Result<Vec<String>> {
     let rel = split(home, dir)?;
     let entries = Dir::open_base(home)?
-        .list(rel)
+        .list_bounded(rel, limit)
         .map_err(|e| refusal(dir, e))?;
     Ok(entries
         .into_iter()

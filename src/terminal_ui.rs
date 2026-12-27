@@ -7,12 +7,12 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Paragraph, Wrap},
+    Terminal,
 };
 use ratatui_textarea::TextArea;
 use soulsteads_harness::{
@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 mod clipboard;
 mod history;
 mod markdown;
+mod sessions;
 
 const INK: Color = Color::Rgb(221, 229, 238);
 const MUTED: Color = Color::Rgb(150, 167, 188);
@@ -69,6 +70,7 @@ struct State {
     viewport: Option<(u16, u16, u16)>,
     keyboard_visible: bool,
     approval: Option<Approval>,
+    sessions: Option<sessions::Picker>,
 }
 #[derive(Default)]
 struct Turn {
@@ -115,6 +117,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/status", "Session details"),
     ("/session", "Session ID"),
+    ("/sessions", "Find and reopen a saved session"),
+    ("/resume", "Open a saved session by ID"),
+    ("/new", "Start a clean chat with this profile"),
     ("/stop", "Cancel active work"),
     ("/compact", "Summarize context"),
     ("/skill", "Use a skill"),
@@ -191,6 +196,7 @@ impl View {
             viewport: None,
             keyboard_visible: false,
             approval: None,
+            sessions: None,
         })))
     }
     pub(crate) fn supported() -> bool {
@@ -248,6 +254,47 @@ impl View {
         s.saved_summary = Some(summary.clone());
         s.dirty = true;
         summary
+    }
+
+    pub(crate) fn show_sessions(
+        &self,
+        recent: soulsteads_harness::journal::RecentSessions,
+        current: Option<&str>,
+    ) {
+        let mut s = self.0.lock().unwrap();
+        s.sessions = Some(sessions::Picker::new(recent, current));
+        s.dirty = true;
+    }
+
+    pub(crate) fn switch_history(
+        &self,
+        store: &soulsteads_harness::journal::SessionStore,
+        session: Option<&str>,
+    ) -> Result<(), soulsteads_harness::error::HarnessError> {
+        let history = session
+            .map(|id| history::History::load(store, id))
+            .transpose()?;
+        let mut s = self.0.lock().unwrap();
+        s.current = None;
+        s.past.clear();
+        s.notices.clear();
+        s.saved_summary = None;
+        s.session = session.unwrap_or_default().to_owned();
+        if let Some(history) = history {
+            s.past = history.turns;
+            s.saved_summary = Some(history.summary);
+        }
+        s.editor = editor();
+        s.recall = None;
+        s.draft.clear();
+        s.activity = None;
+        s.activity_expanded = false;
+        s.reveal_activity = false;
+        s.command_choice = 0;
+        s.scroll = 0;
+        s.viewport = None;
+        s.dirty = true;
+        Ok(())
     }
 
     pub(crate) fn close(&self) {
@@ -340,6 +387,10 @@ impl View {
         }
         let input = event::read()?;
         s.dirty = true;
+        if matches!(input, KeyEvent::Resize(..)) {
+            s.draw()?;
+            return Ok(None);
+        }
         // Approval consumes its own keystrokes. Enter without a typed yes is a
         // denial. Pasted input, including terminal bracketed paste, is ignored.
         if let Some(a) = s.approval.as_mut() {
@@ -388,10 +439,42 @@ impl View {
             }
             return Ok(None);
         }
+        if !s.keyboard_visible
+            && terminal::size().is_ok_and(|(w, h)| w >= MIN_COLUMNS && h >= MIN_ROWS)
+        {
+            // A key can arrive before the resize notification. Redraw the
+            // newly visible controls before deciding whether to accept it.
+            s.draw()?;
+            s.dirty = true;
+        }
         if !s.keyboard_visible {
             if let KeyEvent::Key(k) = input {
-                if k.kind != KeyEventKind::Release && interrupt(k) {
+                if k.kind != KeyEventKind::Release {
+                    if interrupt(k) {
+                        interrupt_process();
+                    } else if k.code == KeyCode::Esc {
+                        s.sessions = None;
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(picker) = s.sessions.as_mut() {
+            if let KeyEvent::Key(k) = input {
+                if k.kind == KeyEventKind::Release {
+                    return Ok(None);
+                }
+                if interrupt(k) {
                     interrupt_process();
+                    return Ok(None);
+                }
+                match picker.key(k) {
+                    sessions::KeyAction::Keep => (),
+                    sessions::KeyAction::Close => s.sessions = None,
+                    sessions::KeyAction::Open(id) => {
+                        s.sessions = None;
+                        return Ok(Some(format!("/resume {id}")));
+                    }
                 }
             }
             return Ok(None);
@@ -403,6 +486,7 @@ impl View {
                     KeyCode::F(2) => s.toggle_activity(),
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
+                    KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.recall_prompt(false)
                     }
@@ -643,6 +727,8 @@ impl State {
                 self.viewport = None;
                 let hint = if self.approval.is_some() {
                     "Enlarge terminal\nEsc denies this request"
+                } else if self.sessions.is_some() {
+                    "Enlarge terminal\nEsc closes the picker"
                 } else {
                     "Enlarge terminal\nCtrl-C to exit"
                 };
@@ -691,6 +777,15 @@ impl State {
                 header_lines.push(styled(format!("  {summary}"), AMBER));
             }
             frame.render_widget(Paragraph::new(header_lines), header);
+            if let (None, Some(picker)) = (&self.approval, self.sessions.as_mut()) {
+                self.viewport = None;
+                picker.render(
+                    frame,
+                    body.union(suggestions).union(composer).union(footer),
+                    compact,
+                );
+                return;
+            }
             if let Some(a) = self.approval.as_mut() {
                 self.viewport = None;
                 let available = body.union(composer);
@@ -851,13 +946,14 @@ impl State {
                 );
             }
             frame.render_widget(&self.editor, composer);
-            let hints = "  Enter send · F2 activity · F3/F4 turn · PgUp/PgDn scroll · /help";
+            let hints =
+                "  Enter send · F2 activity · F3/F4 turn · F6 sessions · PgUp/PgDn scroll · /help";
             let footer_text = if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nPgUp/PgDn scroll · /help".into()
+                "Enter send · Alt+Enter ↵\nF6 sessions · PgUp/PgDn scroll".into()
             } else if compact {
-                "Enter send · /help".into()
+                "Enter send · F6 sessions".into()
             } else if !self.session.is_empty() && footer.width >= 96 {
                 format!(
                     "{hints} · {}",

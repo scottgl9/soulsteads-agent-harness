@@ -335,7 +335,8 @@ enum Cmd {
     /// turn of the same session (new, or `--session` to continue). Tool
     /// progress on stderr, answers on stdout; `ask` tools are approved at the
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
-    /// exits. Commands: /help /status /session /retry /compact /skill <name> <task> /ack <attempt_id> /stop /exit.
+    /// exits. Use /help to see chat commands. In the full-screen terminal,
+    /// /sessions lets you browse saved sessions and /new starts a fresh chat.
     Chat {
         /// Open the full-screen terminal interface (requires an interactive terminal).
         #[arg(long)]
@@ -2860,6 +2861,9 @@ const CHAT_HELP: &str = r"Chat commands
   /config               Set up a new local LLM profile (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
+  /sessions             Browse saved sessions (TUI only)
+  /resume <session>     Open a saved session (TUI only)
+  /new                  Start a fresh chat with the current profile (TUI only)
   /compact              Summarize older context
   /skill <name> <task>   Use a configured skill for one turn
   /retry                Reattach to this session's Workboard goal
@@ -2882,6 +2886,86 @@ fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
     );
     ack.extend(ids);
     note
+}
+
+fn is_session_navigation(command: &str) -> bool {
+    matches!(command, "/sessions" | "/resume" | "/new")
+}
+
+async fn navigate_chat(
+    ui: &Arc<terminal_ui::View>,
+    store: &SessionStore,
+    session: &mut Option<String>,
+    command: &str,
+    arguments: &str,
+) -> bool {
+    let arguments = arguments.trim();
+    if command == "/sessions" {
+        if !arguments.is_empty() {
+            ui.notice("usage: /sessions".into());
+            return false;
+        }
+        let store = store.clone();
+        match tokio::task::spawn_blocking(move || store.recent_sessions()).await {
+            Ok(Ok(recent)) => ui.show_sessions(recent, session.as_deref()),
+            Ok(Err(error)) => ui.notice(format!("Could not list saved sessions: {error}")),
+            Err(_) => ui.notice("The saved session listing was interrupted.".into()),
+        }
+        return false;
+    }
+    let next = match command {
+        "/resume" if soulsteads_harness::journal::valid_session_id(arguments) => {
+            if session.as_deref() == Some(arguments) {
+                ui.notice("This session is already open.".into());
+                return false;
+            }
+            Some(arguments.to_owned())
+        }
+        "/new" if arguments.is_empty() => None,
+        "/resume" => {
+            ui.notice("usage: /resume <session-id>".into());
+            return false;
+        }
+        _ => {
+            ui.notice("usage: /new".into());
+            return false;
+        }
+    };
+    let store = store.clone();
+    let target = next.clone();
+    let view = ui.clone();
+    match tokio::task::spawn_blocking(move || view.switch_history(&store, target.as_deref())).await
+    {
+        Ok(Ok(())) => {
+            let message = next.as_ref().map_or_else(
+                || "New chat. Type a message to begin.".to_owned(),
+                |id| format!("Opened saved session {id}"),
+            );
+            *session = next;
+            ui.notice(message);
+            true
+        }
+        Ok(Err(error)) => {
+            ui.notice(format!("Could not open saved session: {error}"));
+            false
+        }
+        Err(_) => {
+            ui.notice("Opening the saved session was interrupted.".into());
+            false
+        }
+    }
+}
+
+fn reset_session_input(
+    ui: &terminal_ui::View,
+    input: &mut chat_input::ChatInput,
+    acknowledgements: &mut Vec<String>,
+) {
+    let queued = input.discard_typeahead();
+    if queued > 0 || !acknowledgements.is_empty() {
+        ui.notice("Cleared queued input and acknowledgements from the previous chat.".into());
+    }
+    acknowledgements.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2987,6 +3071,7 @@ async fn chat(
         }
     });
     let mut ack: Vec<String> = vec![];
+    let session_store = SessionStore::new(&home, &loaded.config.agent.id);
     let mut config_wizard =
         terminal_config::Wizard::new(first_run, create_parent, sel.workspace.clone());
     let needs_model_setup =
@@ -2994,9 +3079,8 @@ async fn chat(
     // Opening a TUI, including configuration, is an inspect-only action.
     // Don't initialize the engine or start MCP until the operator submits work.
     if let Some(ui) = view.as_ref() {
-        let summary = if let Some(id) = session.as_deref() {
-            let store = SessionStore::new(&home, &loaded.config.agent.id);
-            ui.restore_history(&store, id)
+        let mut summary = if let Some(id) = session.as_deref() {
+            ui.restore_history(&session_store, id)
         } else if needs_model_setup {
             "LLM setup is needed. Use /config to create an endpoint profile.".into()
         } else {
@@ -3069,6 +3153,20 @@ async fn chat(
             let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
             if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                 ui.notice("Finish with /config save or /config cancel first.".into());
+                continue;
+            }
+            if is_session_navigation(command) {
+                if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                    reset_session_input(ui, &mut input, &mut ack);
+                    allow_instruction_change = false;
+                    allow_grants_change = false;
+                    summary = if let Some(id) = &session {
+                        format!("Saved session {id}")
+                    } else {
+                        "New chat".into()
+                    };
+                    let _ = ui.open(&label, &summary, session.as_deref());
+                }
                 continue;
             }
             match command {
@@ -3259,6 +3357,19 @@ async fn chat(
         let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
         if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
             notice!("Finish with /config save or /config cancel first.");
+            continue;
+        }
+        if is_session_navigation(command) {
+            if let Some(ui) = &view {
+                if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                    reset_session_input(ui, &mut input, &mut ack);
+                    allow_instruction_change = false;
+                    allow_grants_change = false;
+                    last_turn = None;
+                }
+            } else {
+                notice!("Use chat --tui to switch sessions.");
+            }
             continue;
         }
         let mut skill = None;

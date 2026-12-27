@@ -151,6 +151,20 @@ to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
 
+### Find and switch terminal sessions
+
+Press F6 or enter `/sessions` to browse recent journals for the current
+agent. Type a few words from the first prompt, model, or session ID to
+filter the list. Use the arrow keys and Enter to open, or Esc to return
+to your draft. Use `/resume SESSION_ID` to open a journal directly and
+`/new` to start a fresh chat with the current profile.
+
+Opening a saved chat shows its history before submitting a turn. The
+next turn checks the saved model, workspace, and grants against
+the active profile. Changing chats clears pending input and acknowledgements
+from the previous conversation. The picker shows up to 64 recent journals.
+The `sessions` CLI command lists IDs outside the picker.
+
 ### Configure an LLM from the terminal
 
 Type `/config` in the native TUI. It displays the current model and endpoint

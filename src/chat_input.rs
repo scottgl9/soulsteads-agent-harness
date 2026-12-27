@@ -45,6 +45,12 @@ impl ChatInput {
         self.queued.push_front(line);
     }
 
+    pub(crate) fn discard_typeahead(&mut self) -> usize {
+        let count = self.queued.len();
+        self.queued.clear();
+        count
+    }
+
     async fn read_line(&mut self) -> io::Result<Option<String>> {
         if let Some(ui) = &self.view {
             return ui.next().await;

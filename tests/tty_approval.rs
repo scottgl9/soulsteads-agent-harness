@@ -667,6 +667,83 @@ fn seed_tui_session(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_picker_resumes_and_switches_without_crossing_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("alpha answer")),
+        ok(text_body("beta answer")),
+        ok(text_body("alpha continued")),
+        ok(text_body("standalone answer")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let cfg = setup.config_path();
+    let home = setup.home();
+    let (alpha, alpha_path) = seed_tui_session(&cfg, &home, b"alpha project\n/exit\n");
+    let (beta, beta_path) = seed_tui_session(&cfg, &home, b"beta project\n/exit\n");
+    let original_alpha = std::fs::read(&alpha_path).unwrap();
+    let original_beta = std::fs::read(&beta_path).unwrap();
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, None);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"unsent draft\x1b[17~");
+    assert!(pty.wait_for_rendered("Saved sessions", 5));
+    assert!(pty.wait_for_rendered("beta project", 5));
+    pty.type_bytes(b"no matches");
+    assert!(pty.wait_for_rendered("No matching sessions", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("unsent draft", 5));
+
+    pty.resize(38, 14);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"\x1b[17~alpha");
+    assert!(pty.wait_for_rendered("Filter: alpha", 5));
+    assert!(pty.wait_for_rendered("alpha project", 5));
+    assert!(!pty.rendered_text().contains("beta project"));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("alpha answer", 5));
+    assert!(!pty.rendered_text().contains("unsent draft"));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&alpha_path).unwrap(), original_alpha);
+    assert_eq!(std::fs::read(&beta_path).unwrap(), original_beta);
+    pty.type_bytes(b"continue alpha\r");
+    assert!(pty.wait_for_rendered("alpha continued", 10));
+    pty.type_bytes(b"/ack queued-before-switch\r");
+    assert!(pty.wait_for_rendered("will acknowledge", 5));
+
+    pty.resize(110, 28);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(format!("/resume {beta}\r").as_bytes());
+    assert!(pty.wait_for_rendered("beta answer", 5));
+    assert!(!pty.rendered_text().contains("alpha continued"));
+    assert!(pty.wait_for_rendered("Cleared queued input and acknowledgements", 5));
+    pty.type_bytes(b"/resume missing-session\r");
+    assert!(pty.wait_for_rendered("Could not open saved session", 5));
+    assert!(pty.rendered_text().contains("beta answer"));
+    pty.type_bytes(b"/new\r");
+    assert!(pty.wait_for_rendered("New chat. Type a message", 5));
+    assert!(!pty.rendered_text().contains("beta answer"));
+    pty.type_bytes(b"fresh prompt\r");
+    assert!(pty.wait_for_rendered("standalone answer", 10));
+    pty.type_bytes(format!("/resume {alpha}\r").as_bytes());
+    assert!(pty.wait_for_rendered("alpha continued", 5));
+    assert!(!pty.rendered_text().contains("standalone answer"));
+    pty.type_bytes(b"/exit\r");
+    let (exit, stderr) = finish(child, 10);
+    assert_eq!(exit, Some(0), "{stderr}");
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].contains("alpha project"));
+    assert!(!requests[2].contains("beta project"));
+    assert!(requests[3].contains("fresh prompt"));
+    assert!(!requests[3].contains("alpha project"));
+    assert!(!requests[3].contains("beta project"));
+    assert_eq!(std::fs::read(beta_path).unwrap(), original_beta);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_available() {
     let dir = tempfile::tempdir().unwrap();
     let report = std::iter::once("report start".to_owned())
