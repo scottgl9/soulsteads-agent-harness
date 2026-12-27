@@ -336,7 +336,8 @@ enum Cmd {
     /// progress on stderr, answers on stdout; `ask` tools are approved at the
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
     /// exits. Use /help to see chat commands. In the full-screen terminal,
-    /// /sessions lets you browse saved sessions and /new starts a fresh chat.
+    /// /sessions browses saved sessions, /new starts a fresh chat, and
+    /// /profiles selects a saved model for a fresh chat.
     Chat {
         /// Open the full-screen terminal interface (requires an interactive terminal).
         #[arg(long)]
@@ -2859,6 +2860,7 @@ async fn prepare(
 const CHAT_HELP: &str = r"Chat commands
 
   /config               Set up a new local LLM profile (TUI only)
+  /profiles             Choose a saved model for a fresh chat (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /sessions             Browse saved sessions (TUI only)
@@ -2968,11 +2970,40 @@ fn reset_session_input(
     acknowledgements.clear();
 }
 
+fn select_chat_profile(
+    ui: &terminal_ui::View,
+    loaded: &soulsteads_harness::config::Loaded,
+    current: Option<&str>,
+    choices: &mut Vec<terminal_config::ProfileChoice>,
+    line: &str,
+) -> Option<terminal_config::ProfileChoice> {
+    if line == "/profiles" {
+        match terminal_config::profiles(loaded, current) {
+            Ok(profiles) => {
+                ui.show_profiles(&profiles);
+                *choices = profiles;
+            }
+            Err(error) => ui.notice(error.into()),
+        }
+        return None;
+    }
+    let index = line.strip_prefix("\0profile:")
+        .and_then(|index| index.parse::<usize>().ok())
+        .and_then(|index| index.checked_sub(1));
+    let Some(index) = index.filter(|&index| index < choices.len()) else {
+        ui.notice("Open /profiles and review a model before starting a fresh chat.".into());
+        return None;
+    };
+    let selected = choices.swap_remove(index);
+    choices.clear();
+    Some(selected)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat(
     mut loaded: soulsteads_harness::config::Loaded,
     home: PathBuf,
-    sel: Selection,
+    mut sel: Selection,
     mut session: Option<String>,
     tui: bool,
     approve_ask: bool,
@@ -3072,568 +3103,614 @@ async fn chat(
     });
     let mut ack: Vec<String> = vec![];
     let session_store = SessionStore::new(&home, &loaded.config.agent.id);
-    let mut config_wizard =
-        terminal_config::Wizard::new(first_run, create_parent, sel.workspace.clone());
-    let needs_model_setup =
-        terminal_config::needs_setup(&loaded.config.provider, sel.model.as_deref());
-    // Opening a TUI, including configuration, is an inspect-only action.
-    // Don't initialize the engine or start MCP until the operator submits work.
-    if let Some(ui) = view.as_ref() {
-        let mut summary = if let Some(id) = session.as_deref() {
-            ui.restore_history(&session_store, id)
-        } else if needs_model_setup {
-            "LLM setup is needed. Use /config to create an endpoint profile.".into()
+    let mut profile_choices = Vec::new();
+    let mut active_profile: Option<String> = None;
+    let mut last_status = RunStatus::Completed;
+    let mut last_turn: Option<RunStatus> = None;
+    let exit = 'runtime: loop {
+        let mut config_wizard =
+            terminal_config::Wizard::new(first_run && active_profile.is_none(), create_parent, sel.workspace.clone());
+        let needs_model_setup =
+            terminal_config::needs_setup(&loaded.config.provider, sel.model.as_deref());
+        // Opening a TUI, including configuration, is an inspect-only action.
+        // Don't initialize the engine or start MCP until the operator submits work.
+        if let Some(ui) = view.as_ref() {
+            let mut summary = if let Some(id) = session.as_deref() {
+                ui.restore_history(&session_store, id)
+            } else if needs_model_setup {
+                "LLM setup is needed. Use /config to create an endpoint profile.".into()
+            } else {
+                format!(
+                    "Agent: {} · Model: {} · no session yet",
+                    terminal_safe(&loaded.config.agent.id, false),
+                    terminal_safe(
+                        sel.model
+                            .as_deref()
+                            .or(loaded.config.provider.model.as_deref())
+                            .unwrap_or("(not set)"),
+                        false
+                    )
+                )
+            };
+            let model = sel
+                .model
+                .as_deref()
+                .or(loaded.config.provider.model.as_deref())
+                .unwrap_or("default model");
+            let label = format!("{} · {model}", loaded.config.agent.id);
+            if let Err(e) = ui.open(
+                &label,
+                if session.is_some() {
+                    "Saved session · no work started"
+                } else if needs_model_setup {
+                    "LLM setup · no work started"
+                } else {
+                    "New chat · no work started"
+                },
+                session.as_deref(),
+            ) {
+                return fail(
+                    &HarnessError::Io(format!("cannot open terminal UI: {e}")),
+                    false,
+                );
+            }
+            if needs_model_setup {
+                ui.notice("LLM setup is needed. Use /config to create an endpoint profile.".into());
+            }
+            if first_run {
+                ui.notice(
+                    "First profile: no tools, workspace grants or MCP servers will be enabled.".into(),
+                );
+            }
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = wake.cancelled() => {
+                        ui.close();
+                        std::process::exit(ctl.lock().unwrap().terminating.unwrap_or(130));
+                    }
+                    r = input.next() => r,
+                };
+                let line = match next {
+                    Ok(Some(line)) => line,
+                    Ok(None) => {
+                        ui.close();
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        ui.close();
+                        return fail(
+                            &HarnessError::Io(format!("cannot read terminal input: {e}")),
+                            false,
+                        );
+                    }
+                };
+                let t = line.trim();
+                let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+                if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
+                    ui.notice("Finish with /config save or /config cancel first.".into());
+                    continue;
+                }
+                if command == "/profiles" || command.starts_with("\0profile:") {
+                    if let Some(choice) = select_chat_profile(ui, &loaded, active_profile.as_deref(), &mut profile_choices, t) {
+                        let _ = ui.switch_history(&session_store, None);
+                        reset_session_input(ui, &mut input, &mut ack);
+                        loaded.config.provider = choice.configured_provider;
+                        active_profile = Some(choice.id);
+                        sel.model = None;
+                        session = None;
+                        allow_instruction_change = false;
+                        allow_grants_change = false;
+                        last_status = RunStatus::Completed;
+                        last_turn = None;
+                        continue 'runtime;
+                    }
+                    continue;
+                }
+                if is_session_navigation(command) {
+                    if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                        reset_session_input(ui, &mut input, &mut ack);
+                        allow_instruction_change = false;
+                        allow_grants_change = false;
+                        summary = if let Some(id) = &session {
+                            format!("Saved session {id}")
+                        } else {
+                            "New chat".into()
+                        };
+                        let _ = ui.open(&label, &summary, session.as_deref());
+                    }
+                    continue;
+                }
+                match command {
+                    "" => {}
+                    "/config" => ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())),
+                    "/exit" | "/quit" => {
+                        ui.close();
+                        return ExitCode::SUCCESS;
+                    }
+                    "/help" => ui.notice(format!(
+                        "{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts."
+                    )),
+                    "/status" if arguments.is_empty() => {
+                        ui.notice(format!("{summary}\nNo turn started in this chat."));
+                    }
+                    "/status" => ui.notice("usage: /status".into()),
+                    "/session" => ui.notice(format!("Session: {}", terminal_safe(session.as_deref().unwrap_or("(none yet)"), false))),
+                    "/stop" if arguments.is_empty() => {
+                        ui.notice("No turn is running in this chat.".into());
+                    }
+                    "/stop" => ui.notice("usage: /stop".into()),
+                    "/ack" => ui.notice(queue_chat_ack(arguments, &mut ack)),
+                    "/retry" if !arguments.is_empty() => {
+                        ui.notice("usage: /retry (uses the current session)".into());
+                    }
+                    "/retry" if approve_ask => {
+                        ui.notice(
+                            "[retry] reopen chat without --approve-ask to keep the original approval checks.".into()
+                        );
+                    }
+                    "/compact" if !arguments.is_empty() => ui.notice("usage: /compact".into()),
+                    "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
+                        ui.notice("usage: /skill <name> <task>".into());
+                    }
+                    "/retry" | "/compact" | "/skill" if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
+                    "/retry" | "/compact" | "/skill" => {
+                        input.restore_next(line);
+                        break;
+                    }
+                    c if c.starts_with('/') => ui.notice(format!(
+                        "unknown command {}; {CHAT_HELP}",
+                        terminal_safe(c, false)
+                    )),
+                    _ if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
+                    _ => {
+                        input.restore_next(line);
+                        break;
+                    }
+                }
+            }
+        }
+        let sink: Arc<dyn EventSink> = if let Some(ui) = &view {
+            ui.clone()
+        } else {
+            Arc::new(TextSink::default())
+        };
+        let prepare_work = prepare(
+            &mut loaded,
+            &home,
+            &sel,
+            sink,
+            Some(approver.clone()),
+            &setup_cancel,
+        );
+        let prepared = if let Some(ui) = &view {
+            ui.notice("Starting the runtime on request…".into());
+            input.during(prepare_work, &setup_cancel).await
+        } else {
+            prepare_work.await
+        };
+        // Preparation can finish with a /stop already buffered in the terminal.
+        let input_error = if prepared.is_ok() && !setup_cancel.is_cancelled() {
+            input.poll_tui_startup_input(&setup_cancel).err()
+        } else {
+            None
+        };
+        // A startup /stop must discard the queued prompt even if MCP setup just
+        // completed. Preserve the signal-specific exit codes when a signal won.
+        let stop_code = ctl.lock().unwrap().terminating.or_else(|| {
+            setup_cancel
+                .is_cancelled()
+                .then_some(i32::from(exit_code(RunStatus::Cancelled)))
+        });
+        let (engine, host) = match (prepared, stop_code) {
+            (Ok(x), None) if input_error.is_none() => x,
+            (Ok((engine, host)), code) => {
+                // Drop the owners after bounded shutdown so any remaining process
+                // group guards run even if graceful shutdown timed out.
+                drop(engine);
+                if let Some(h) = &host {
+                    shutdown_bounded(h).await;
+                }
+                drop(host);
+                if let Some(ui) = &view {
+                    ui.close();
+                }
+                if let Some(code) = code {
+                    std::process::exit(code);
+                }
+                let error = input_error.expect("startup input failed");
+                return fail(&HarnessError::Io(format!("terminal input: {error}")), false);
+            }
+            // A cancelled connect already shut down what it had started.
+            (Err(_), Some(code)) => {
+                if let Some(ui) = &view {
+                    ui.close();
+                }
+                std::process::exit(code);
+            }
+            (Err(e), None) => {
+                if let Some(ui) = &view {
+                    ui.close();
+                }
+                return fail(&e, false);
+            }
+        };
+        let caps = engine.provider.capabilities();
+        // Keep the human prompt off redirected stderr and preserve plain logs
+        // for piped sessions, even when the other descriptor is a terminal.
+        // SAFETY: isatty on standard descriptors.
+        let interactive = unsafe { libc::isatty(0) == 1 && libc::isatty(2) == 1 };
+        let workspace = terminal_safe(
+            engine.grants.workspace.as_deref().unwrap_or("(none)"),
+            false,
+        );
+        let agent = terminal_safe(&loaded.config.agent.id, false);
+        let provider = terminal_safe(caps.provider, false);
+        let model = terminal_safe(&caps.model, false);
+        let banner = if interactive {
+            format!(
+                "Agent Harness · {agent} · {provider} / {model}\n  Workspace: {workspace}\n  /help for commands · /status for session details"
+            )
         } else {
             format!(
-                "Agent: {} · Model: {} · no session yet",
-                terminal_safe(&loaded.config.agent.id, false),
-                terminal_safe(
-                    sel.model
-                        .as_deref()
-                        .or(loaded.config.provider.model.as_deref())
-                        .unwrap_or("(not set)"),
-                    false
-                )
+                "soulsteads-harness chat: agent={agent} provider={} model={} workspace={workspace} tools={:?}",
+                caps.provider, caps.model, engine.policy.granted_tools
             )
         };
-        let model = sel
-            .model
-            .as_deref()
-            .or(loaded.config.provider.model.as_deref())
-            .unwrap_or("default model");
-        let label = format!("{} · {model}", loaded.config.agent.id);
-        if let Err(e) = ui.open(
-            &label,
-            if session.is_some() {
-                "Saved session · no work started"
-            } else if needs_model_setup {
-                "LLM setup · no work started"
-            } else {
-                "New chat · no work started"
-            },
-            session.as_deref(),
-        ) {
-            return fail(
-                &HarnessError::Io(format!("cannot open terminal UI: {e}")),
-                false,
-            );
+        if let Some(ui) = &view {
+            if let Err(e) = ui.open(
+                &format!("{agent} · {model}"),
+                &workspace,
+                session.as_deref(),
+            ) {
+                if let Some(h) = &host {
+                    shutdown_bounded(h).await;
+                }
+                return fail(
+                    &HarnessError::Io(format!("cannot open terminal UI: {e}")),
+                    false,
+                );
+            }
+        } else {
+            eprintln!("{}", terminal_safe(&banner, true));
+            if let Some(s) = &session {
+                eprintln!("continuing session {}", terminal_safe(s, false));
+            }
         }
-        if needs_model_setup {
-            ui.notice("LLM setup is needed. Use /config to create an endpoint profile.".into());
-        }
-        if first_run {
-            ui.notice(
-                "First profile: no tools, workspace grants or MCP servers will be enabled.".into(),
-            );
-        }
+        // The process exit status also reflects invalid local commands and retry
+        // outcomes. Do not present either as the result of a submitted chat turn.
         loop {
-            let next = tokio::select! {
-                biased;
-                _ = wake.cancelled() => {
-                    ui.close();
-                    std::process::exit(ctl.lock().unwrap().terminating.unwrap_or(130));
-                }
-                r = input.next() => r,
-            };
-            let line = match next {
-                Ok(Some(line)) => line,
-                Ok(None) => {
-                    ui.close();
-                    return ExitCode::SUCCESS;
-                }
-                Err(e) => {
-                    ui.close();
-                    return fail(
-                        &HarnessError::Io(format!("cannot read terminal input: {e}")),
-                        false,
-                    );
-                }
+            if ctl.lock().unwrap().terminating.is_some() {
+                break;
+            }
+            if interactive && view.is_none() {
+                use std::io::Write as _;
+                eprint!("you> ");
+                let _ = std::io::stderr().flush();
+            }
+            let line = tokio::select! {
+                r = input.next() => match r {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) => {
+                        notice!("[input] {}", terminal_safe(&error.to_string(), false));
+                        last_status = RunStatus::Failed;
+                        break;
+                    }
+                },
+                _ = wake.cancelled() => break,
             };
             let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
             let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
             if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
-                ui.notice("Finish with /config save or /config cancel first.".into());
+                notice!("Finish with /config save or /config cancel first.");
+                continue;
+            }
+            if command == "/profiles" || command.starts_with("\0profile:") {
+                if let Some(ui) = &view {
+                    if let Some(choice) = select_chat_profile(ui, &loaded, active_profile.as_deref(), &mut profile_choices, t) {
+                        let _ = ui.switch_history(&session_store, None);
+                        reset_session_input(ui, &mut input, &mut ack);
+                        drop(engine);
+                        if let Some(host) = &host {
+                            shutdown_bounded(host).await;
+                        }
+                        drop(host);
+                        loaded.config.provider = choice.configured_provider;
+                        active_profile = Some(choice.id);
+                        sel.model = None;
+                        session = None;
+                        allow_instruction_change = false;
+                        allow_grants_change = false;
+                        last_status = RunStatus::Completed;
+                        last_turn = None;
+                        continue 'runtime;
+                    }
+                } else {
+                    notice!("Use chat --tui to choose a profile for a new chat.");
+                }
                 continue;
             }
             if is_session_navigation(command) {
-                if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
-                    reset_session_input(ui, &mut input, &mut ack);
-                    allow_instruction_change = false;
-                    allow_grants_change = false;
-                    summary = if let Some(id) = &session {
-                        format!("Saved session {id}")
+                if let Some(ui) = &view {
+                    if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                        reset_session_input(ui, &mut input, &mut ack);
+                        allow_instruction_change = false;
+                        allow_grants_change = false;
+                        last_turn = None;
+                    }
+                } else {
+                    notice!("Use chat --tui to switch sessions.");
+                }
+                continue;
+            }
+            let mut skill = None;
+            let mut retry = None;
+            let mut task = line.as_str();
+            let compact = match command {
+                "/exit" | "/quit" => break,
+                "/help" => {
+                    notice!("{CHAT_HELP}");
+                    continue;
+                }
+                "/config" => {
+                    if view.is_some() {
+                        notice!(
+                            "{}",
+                            config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())
+                        );
                     } else {
-                        "New chat".into()
+                        notice!("Use chat --tui for local LLM profile setup.");
+                    }
+                    continue;
+                }
+                "/status" => {
+                    if !arguments.is_empty() {
+                        notice!("usage: /status");
+                        continue;
+                    }
+                    let id = terminal_safe(session.as_deref().unwrap_or("(not started)"), false);
+                    let status = last_turn.map_or("(none in this chat)", RunStatus::as_str);
+                    notice!(
+                        "Chat status\n  Agent: {agent}\n  Model: {model} ({provider})\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}"
+                    );
+                    continue;
+                }
+                "/session" => {
+                    notice!("session: {}", session.as_deref().unwrap_or("(none yet)"));
+                    continue;
+                }
+                "/stop" => {
+                    if t == "/stop" {
+                        notice!("[stop] no turn is running");
+                    } else {
+                        notice!("usage: /stop");
+                    }
+                    continue;
+                }
+                "/retry" => {
+                    if !arguments.is_empty() {
+                        notice!("usage: /retry (uses the current session)");
+                        last_status = RunStatus::Failed;
+                        continue;
+                    }
+                    let Some(id) = &session else {
+                        notice!(
+                            "[retry] no current session. Open the original session with chat --session SESSION."
+                        );
+                        last_status = RunStatus::Failed;
+                        continue;
                     };
-                    let _ = ui.open(&label, &summary, session.as_deref());
+                    if approve_ask {
+                        notice!(
+                            "[retry] reopen chat without --approve-ask to keep the original approval checks."
+                        );
+                        last_status = RunStatus::Failed;
+                        continue;
+                    }
+                    retry = Some(id.clone());
+                    false
                 }
-                continue;
-            }
-            match command {
-                "" => {}
-                "/config" => ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())),
-                "/exit" | "/quit" => {
-                    ui.close();
-                    return ExitCode::SUCCESS;
+                "/compact" => {
+                    if t != "/compact" {
+                        notice!("usage: /compact");
+                        continue;
+                    }
+                    if session.is_none() {
+                        notice!("[context] no session yet; run a turn first");
+                        continue;
+                    }
+                    true
                 }
-                "/help" => ui.notice(format!(
-                    "{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts."
-                )),
-                "/status" if arguments.is_empty() => {
-                    ui.notice(format!("{summary}\nNo turn started in this chat."));
-                }
-                "/status" => ui.notice("usage: /status".into()),
-                "/session" => ui.notice(format!("Session: {}", terminal_safe(session.as_deref().unwrap_or("(none yet)"), false))),
-                "/stop" if arguments.is_empty() => {
-                    ui.notice("No turn is running in this chat.".into());
-                }
-                "/stop" => ui.notice("usage: /stop".into()),
-                "/ack" => ui.notice(queue_chat_ack(arguments, &mut ack)),
-                "/retry" if !arguments.is_empty() => {
-                    ui.notice("usage: /retry (uses the current session)".into());
-                }
-                "/retry" if approve_ask => {
-                    ui.notice(
-                        "[retry] reopen chat without --approve-ask to keep the original approval checks.".into()
-                    );
-                }
-                "/compact" if !arguments.is_empty() => ui.notice("usage: /compact".into()),
-                "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
-                    ui.notice("usage: /skill <name> <task>".into());
-                }
-                "/retry" | "/compact" | "/skill" if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
-                "/retry" | "/compact" | "/skill" => {
-                    input.restore_next(line);
-                    break;
-                }
-                c if c.starts_with('/') => ui.notice(format!(
-                    "unknown command {}; {CHAT_HELP}",
-                    terminal_safe(c, false)
-                )),
-                _ if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
-                _ => {
-                    input.restore_next(line);
-                    break;
-                }
-            }
-        }
-    }
-    let sink: Arc<dyn EventSink> = if let Some(ui) = &view {
-        ui.clone()
-    } else {
-        Arc::new(TextSink::default())
-    };
-    let prepare_work = prepare(
-        &mut loaded,
-        &home,
-        &sel,
-        sink,
-        Some(approver),
-        &setup_cancel,
-    );
-    let prepared = if let Some(ui) = &view {
-        ui.notice("Starting the runtime on request…".into());
-        input.during(prepare_work, &setup_cancel).await
-    } else {
-        prepare_work.await
-    };
-    // Preparation can finish with a /stop already buffered in the terminal.
-    let input_error = if prepared.is_ok() && !setup_cancel.is_cancelled() {
-        input.poll_tui_startup_input(&setup_cancel).err()
-    } else {
-        None
-    };
-    // A startup /stop must discard the queued prompt even if MCP setup just
-    // completed. Preserve the signal-specific exit codes when a signal won.
-    let stop_code = ctl.lock().unwrap().terminating.or_else(|| {
-        setup_cancel
-            .is_cancelled()
-            .then_some(i32::from(exit_code(RunStatus::Cancelled)))
-    });
-    let (engine, host) = match (prepared, stop_code) {
-        (Ok(x), None) if input_error.is_none() => x,
-        (Ok((engine, host)), code) => {
-            // Drop the owners after bounded shutdown so any remaining process
-            // group guards run even if graceful shutdown timed out.
-            drop(engine);
-            if let Some(h) = &host {
-                shutdown_bounded(h).await;
-            }
-            drop(host);
-            if let Some(ui) = &view {
-                ui.close();
-            }
-            if let Some(code) = code {
-                std::process::exit(code);
-            }
-            let error = input_error.expect("startup input failed");
-            return fail(&HarnessError::Io(format!("terminal input: {error}")), false);
-        }
-        // A cancelled connect already shut down what it had started.
-        (Err(_), Some(code)) => {
-            if let Some(ui) = &view {
-                ui.close();
-            }
-            std::process::exit(code);
-        }
-        (Err(e), None) => {
-            if let Some(ui) = &view {
-                ui.close();
-            }
-            return fail(&e, false);
-        }
-    };
-    let caps = engine.provider.capabilities();
-    // Keep the human prompt off redirected stderr and preserve plain logs
-    // for piped sessions, even when the other descriptor is a terminal.
-    // SAFETY: isatty on standard descriptors.
-    let interactive = unsafe { libc::isatty(0) == 1 && libc::isatty(2) == 1 };
-    let workspace = terminal_safe(
-        engine.grants.workspace.as_deref().unwrap_or("(none)"),
-        false,
-    );
-    let agent = terminal_safe(&loaded.config.agent.id, false);
-    let provider = terminal_safe(caps.provider, false);
-    let model = terminal_safe(&caps.model, false);
-    let banner = if interactive {
-        format!(
-            "Agent Harness · {agent} · {provider} / {model}\n  Workspace: {workspace}\n  /help for commands · /status for session details"
-        )
-    } else {
-        format!(
-            "soulsteads-harness chat: agent={agent} provider={} model={} workspace={workspace} tools={:?}",
-            caps.provider, caps.model, engine.policy.granted_tools
-        )
-    };
-    if let Some(ui) = &view {
-        if let Err(e) = ui.open(
-            &format!("{agent} · {model}"),
-            &workspace,
-            session.as_deref(),
-        ) {
-            if let Some(h) = &host {
-                shutdown_bounded(h).await;
-            }
-            return fail(
-                &HarnessError::Io(format!("cannot open terminal UI: {e}")),
-                false,
-            );
-        }
-    } else {
-        eprintln!("{}", terminal_safe(&banner, true));
-        if let Some(s) = &session {
-            eprintln!("continuing session {}", terminal_safe(s, false));
-        }
-    }
-    let mut last_status = RunStatus::Completed;
-    // The process exit status also reflects invalid local commands and retry
-    // outcomes. Do not present either as the result of a submitted chat turn.
-    let mut last_turn: Option<RunStatus> = None;
-    loop {
-        if ctl.lock().unwrap().terminating.is_some() {
-            break;
-        }
-        if interactive && view.is_none() {
-            use std::io::Write as _;
-            eprint!("you> ");
-            let _ = std::io::stderr().flush();
-        }
-        let line = tokio::select! {
-            r = input.next() => match r {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(error) => {
-                    notice!("[input] {}", terminal_safe(&error.to_string(), false));
-                    last_status = RunStatus::Failed;
-                    break;
-                }
-            },
-            _ = wake.cancelled() => break,
-        };
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
-        if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
-            notice!("Finish with /config save or /config cancel first.");
-            continue;
-        }
-        if is_session_navigation(command) {
-            if let Some(ui) = &view {
-                if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
-                    reset_session_input(ui, &mut input, &mut ack);
-                    allow_instruction_change = false;
-                    allow_grants_change = false;
-                    last_turn = None;
-                }
-            } else {
-                notice!("Use chat --tui to switch sessions.");
-            }
-            continue;
-        }
-        let mut skill = None;
-        let mut retry = None;
-        let mut task = line.as_str();
-        let compact = match command {
-            "/exit" | "/quit" => break,
-            "/help" => {
-                notice!("{CHAT_HELP}");
-                continue;
-            }
-            "/config" => {
-                if view.is_some() {
-                    notice!(
-                        "{}",
-                        config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())
-                    );
-                } else {
-                    notice!("Use chat --tui for local LLM profile setup.");
-                }
-                continue;
-            }
-            "/status" => {
-                if !arguments.is_empty() {
-                    notice!("usage: /status");
+                "/ack" => {
+                    notice!("{}", queue_chat_ack(arguments, &mut ack));
                     continue;
                 }
-                let id = terminal_safe(session.as_deref().unwrap_or("(not started)"), false);
-                let status = last_turn.map_or("(none in this chat)", RunStatus::as_str);
-                notice!(
-                    "Chat status\n  Agent: {agent}\n  Model: {model} ({provider})\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}"
+                "/skill" => {
+                    let Some((name, prompt)) = arguments.trim_start().split_once(char::is_whitespace)
+                    else {
+                        notice!("usage: /skill <name> <task>");
+                        last_status = RunStatus::Failed;
+                        continue;
+                    };
+                    skill = Some(name);
+                    task = prompt.trim_start();
+                    false
+                }
+                c if c.starts_with('/') => {
+                    notice!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
+                    continue;
+                }
+                _ => false,
+            };
+            let tok = CancellationToken::new();
+            {
+                // Checked and armed in one critical section with the signal task:
+                // a SIGTERM that already arrived prevents this turn from starting.
+                let mut c = ctl.lock().unwrap();
+                if c.terminating.is_some() {
+                    break;
+                }
+                c.current = Some(tok.clone());
+            }
+            if compact {
+                notice!("[context] compacting older history");
+                // Use the same manual checkpoint operation as `context compact`.
+                // Neither pending acknowledgements nor permission to change session
+                // pins are consumed by chat commands; those belong to the next turn.
+                let work = engine.compact(
+                    RunRequest {
+                        task: String::new(),
+                        session_id: session.clone(),
+                        ack_interrupted: vec![],
+                        allow_instruction_change: false,
+                        allow_grants_change: false,
+                    },
+                    tok.clone(),
                 );
-                continue;
-            }
-            "/session" => {
-                notice!("session: {}", session.as_deref().unwrap_or("(none yet)"));
-                continue;
-            }
-            "/stop" => {
-                if t == "/stop" {
-                    notice!("[stop] no turn is running");
-                } else {
-                    notice!("usage: /stop");
+                let result = input.during(work, &tok).await;
+                ctl.lock().unwrap().current = None;
+                match result {
+                    Ok(s) => notice!(
+                        "[context] compacted {} messages (checkpoint {}); no task completed",
+                        s.covered_messages,
+                        terminal_safe(&s.id, false),
+                    ),
+                    Err(e) => notice!(
+                        "[context] {}: {}",
+                        e.code(),
+                        terminal_safe(&e.to_string(), false)
+                    ),
                 }
                 continue;
             }
-            "/retry" => {
-                if !arguments.is_empty() {
-                    notice!("usage: /retry (uses the current session)");
-                    last_status = RunStatus::Failed;
-                    continue;
+            if let Some(id) = retry {
+                if let Some(ui) = &view {
+                    ui.begin_turn("/retry");
                 }
-                let Some(id) = &session else {
-                    notice!(
-                        "[retry] no current session. Open the original session with chat --session SESSION."
-                    );
-                    last_status = RunStatus::Failed;
-                    continue;
-                };
-                if approve_ask {
-                    notice!(
-                        "[retry] reopen chat without --approve-ask to keep the original approval checks."
-                    );
-                    last_status = RunStatus::Failed;
-                    continue;
+                notice!("[retry] checking the current Workboard goal");
+                let work = engine.retry_goal_review(id, tok.clone());
+                let result = input.during(work, &tok).await;
+                ctl.lock().unwrap().current = None;
+                if let Some(ui) = &view {
+                    ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
                 }
-                retry = Some(id.clone());
-                false
-            }
-            "/compact" => {
-                if t != "/compact" {
-                    notice!("usage: /compact");
-                    continue;
-                }
-                if session.is_none() {
-                    notice!("[context] no session yet; run a turn first");
-                    continue;
-                }
-                true
-            }
-            "/ack" => {
-                notice!("{}", queue_chat_ack(arguments, &mut ack));
-                continue;
-            }
-            "/skill" => {
-                let Some((name, prompt)) = arguments.trim_start().split_once(char::is_whitespace)
-                else {
-                    notice!("usage: /skill <name> <task>");
-                    last_status = RunStatus::Failed;
-                    continue;
-                };
-                skill = Some(name);
-                task = prompt.trim_start();
-                false
-            }
-            c if c.starts_with('/') => {
-                notice!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
-                continue;
-            }
-            _ => false,
-        };
-        let tok = CancellationToken::new();
-        {
-            // Checked and armed in one critical section with the signal task:
-            // a SIGTERM that already arrived prevents this turn from starting.
-            let mut c = ctl.lock().unwrap();
-            if c.terminating.is_some() {
-                break;
-            }
-            c.current = Some(tok.clone());
-        }
-        if compact {
-            notice!("[context] compacting older history");
-            // Use the same manual checkpoint operation as `context compact`.
-            // Neither pending acknowledgements nor permission to change session
-            // pins are consumed by chat commands; those belong to the next turn.
-            let work = engine.compact(
-                RunRequest {
-                    task: String::new(),
-                    session_id: session.clone(),
-                    ack_interrupted: vec![],
-                    allow_instruction_change: false,
-                    allow_grants_change: false,
-                },
-                tok.clone(),
-            );
-            let result = input.during(work, &tok).await;
-            ctl.lock().unwrap().current = None;
-            match result {
-                Ok(s) => notice!(
-                    "[context] compacted {} messages (checkpoint {}); no task completed",
-                    s.covered_messages,
-                    terminal_safe(&s.id, false),
-                ),
-                Err(e) => notice!(
-                    "[context] {}: {}",
-                    e.code(),
-                    terminal_safe(&e.to_string(), false)
-                ),
-            }
-            continue;
-        }
-        if let Some(id) = retry {
-            if let Some(ui) = &view {
-                ui.begin_turn("/retry");
-            }
-            notice!("[retry] checking the current Workboard goal");
-            let work = engine.retry_goal_review(id, tok.clone());
-            let result = input.during(work, &tok).await;
-            ctl.lock().unwrap().current = None;
-            if let Some(ui) = &view {
-                ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
-            }
-            match result {
-                Ok(outcome) => {
-                    last_status = outcome.status;
-                    if outcome.run_id.is_empty() {
-                        let reason = outcome.reason.as_deref().unwrap_or_default();
+                match result {
+                    Ok(outcome) => {
+                        last_status = outcome.status;
+                        if outcome.run_id.is_empty() {
+                            let reason = outcome.reason.as_deref().unwrap_or_default();
+                            notice!(
+                                "[retry] {}: {}",
+                                last_status.as_str(),
+                                terminal_safe(reason, false)
+                            );
+                            if let Some(goal) = loaded
+                                .config
+                                .goal
+                                .as_ref()
+                                .and_then(soulsteads_harness::goal::GoalConfig::workboard)
+                            {
+                                notice!("{}", goal.operator_context(reason).1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_status = RunStatus::Failed;
                         notice!(
                             "[retry] {}: {}",
-                            last_status.as_str(),
-                            terminal_safe(reason, false)
+                            e.code(),
+                            terminal_safe(&e.to_string(), false)
                         );
-                        if let Some(goal) = loaded
-                            .config
-                            .goal
-                            .as_ref()
-                            .and_then(soulsteads_harness::goal::GoalConfig::workboard)
-                        {
-                            notice!("{}", goal.operator_context(reason).1);
-                        }
+                    }
+                }
+                continue;
+            }
+            let request = RunRequest {
+                task: task.to_owned(),
+                session_id: session.clone(),
+                // A refused skill must leave the queued acknowledgements available.
+                ack_interrupted: if skill.is_some() {
+                    ack.clone()
+                } else {
+                    std::mem::take(&mut ack)
+                },
+                allow_instruction_change,
+                allow_grants_change,
+            };
+            if let Some(ui) = &view {
+                ui.begin_turn(task);
+            }
+            let turn = async {
+                if let Some(name) = skill {
+                    notice!("[skill] requested {}", terminal_safe(name, false));
+                    engine.run_with_skill(request, name, tok.clone()).await
+                } else {
+                    engine.run(request, tok.clone()).await
+                }
+            };
+            let r = input.during(turn, &tok).await;
+            ctl.lock().unwrap().current = None;
+            if let Some(ui) = &view {
+                ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
+            }
+            match r {
+                Ok(o) => {
+                    session = Some(o.session_id);
+                    last_status = o.status;
+                    last_turn = Some(o.status);
+                    ack.clear();
+                    // A recorded change is decided once per chat.
+                    allow_instruction_change = false;
+                    if skill.is_none() {
+                        allow_grants_change = false;
                     }
                 }
                 Err(e) => {
-                    last_status = RunStatus::Failed;
                     notice!(
-                        "[retry] {}: {}",
+                        "[error] {}: {}",
                         e.code(),
                         terminal_safe(&e.to_string(), false)
                     );
+                    if let HarnessError::InterruptedEffect(ids) = &e {
+                        notice!(
+                            "inspect the real state, then `/ack {}` to continue (the attempt is recorded as uncertain and NOT replayed)",
+                            ids.join(" ")
+                        );
+                    }
+                    last_status = RunStatus::Failed;
+                    last_turn = Some(RunStatus::Failed);
                 }
             }
-            continue;
         }
-        let request = RunRequest {
-            task: task.to_owned(),
-            session_id: session.clone(),
-            // A refused skill must leave the queued acknowledgements available.
-            ack_interrupted: if skill.is_some() {
-                ack.clone()
-            } else {
-                std::mem::take(&mut ack)
-            },
-            allow_instruction_change,
-            allow_grants_change,
-        };
         if let Some(ui) = &view {
-            ui.begin_turn(task);
+            ui.close();
         }
-        let turn = async {
-            if let Some(name) = skill {
-                notice!("[skill] requested {}", terminal_safe(name, false));
-                engine.run_with_skill(request, name, tok.clone()).await
-            } else {
-                engine.run(request, tok.clone()).await
-            }
-        };
-        let r = input.during(turn, &tok).await;
-        ctl.lock().unwrap().current = None;
-        if let Some(ui) = &view {
-            ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
+        // Owned shutdown on every exit path (end of input, /exit, SIGTERM,
+        // Ctrl-C at the prompt), bounded so a stuck server cannot hold the exit.
+        // Drop both owners before a signal exit can bypass their destructors.
+        drop(engine);
+        if let Some(h) = &host {
+            shutdown_bounded(h).await;
         }
-        match r {
-            Ok(o) => {
-                session = Some(o.session_id);
-                last_status = o.status;
-                last_turn = Some(o.status);
-                ack.clear();
-                // A recorded change is decided once per chat.
-                allow_instruction_change = false;
-                if skill.is_none() {
-                    allow_grants_change = false;
-                }
-            }
-            Err(e) => {
-                notice!(
-                    "[error] {}: {}",
-                    e.code(),
-                    terminal_safe(&e.to_string(), false)
-                );
-                if let HarnessError::InterruptedEffect(ids) = &e {
-                    notice!(
-                        "inspect the real state, then `/ack {}` to continue (the attempt is recorded as uncertain and NOT replayed)",
-                        ids.join(" ")
-                    );
-                }
-                last_status = RunStatus::Failed;
-                last_turn = Some(RunStatus::Failed);
-            }
+        drop(host);
+        if let Some(s) = &session {
+            eprintln!("session: {s}");
         }
-    }
-    if let Some(ui) = &view {
-        ui.close();
-    }
-    // Owned shutdown on every exit path (end of input, /exit, SIGTERM,
-    // Ctrl-C at the prompt), bounded so a stuck server cannot hold the exit.
-    // Drop both owners before a signal exit can bypass their destructors.
-    drop(engine);
-    if let Some(h) = &host {
-        shutdown_bounded(h).await;
-    }
-    drop(host);
-    if let Some(s) = &session {
-        eprintln!("session: {s}");
-    }
-    let terminating = ctl.lock().unwrap().terminating;
-    if let Some(code) = terminating {
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        // Explicit signal exit after owned resource cleanup.
-        std::process::exit(code);
-    }
-    ExitCode::from(exit_code(last_status))
+        let terminating = ctl.lock().unwrap().terminating;
+        if let Some(code) = terminating {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            // Explicit signal exit after owned resource cleanup.
+            std::process::exit(code);
+        }
+        break 'runtime ExitCode::from(exit_code(last_status));
+    };
+    exit
 }
 
 async fn shutdown_bounded(h: &soulsteads_harness::mcp::McpHost) {

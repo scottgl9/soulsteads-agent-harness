@@ -744,6 +744,65 @@ async fn tui_picker_resumes_and_switches_without_crossing_transcripts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let initial = start(vec![ok(text_body("reply from initial"))]).await;
+    let alternate = start(vec![ok(text_body("reply from alternate"))]).await;
+    let setup = Setup::new(dir.path(), &initial.url);
+    let cfg = setup.config_path();
+    let home = setup.home();
+    let bytes = std::fs::read_to_string(&cfg).unwrap();
+    let mut profile = bytes.parse::<toml::Table>().unwrap();
+    profile["provider"]["base_url"] = alternate.url.clone().into();
+    profile["provider"]["model"] = "alternate-review-model".into();
+    let path = dir.path().join("alternate.toml");
+    std::fs::write(&path, toml::to_string(&profile).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut incompatible = profile;
+    incompatible["agent"]["id"] = "unexpected-agent".into();
+    incompatible["provider"]["model"] = "different-authority-model".into();
+    let other = dir.path().join("different.toml");
+    std::fs::write(&other, toml::to_string(&incompatible).unwrap()).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, None);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"first private transcript\r");
+    assert!(pty.wait_for_rendered("reply from initial", 10));
+    pty.type_bytes(b"saved draft\x1b[18~");
+    assert!(pty.wait_for_rendered("New chat profile", 5));
+    pty.type_bytes(b"different-authority-model");
+    assert!(pty.wait_for_rendered("No matching profiles", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("saved draft", 5));
+    pty.resize(42, 16);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"\x1b[18~alternate");
+    assert!(pty.wait_for_rendered("alternate-review-model", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Review new chat", 5));
+    assert!(pty.wait_for_rendered("y starts fresh", 5));
+    assert!(alternate.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("no work started", 5));
+    assert!(!pty.rendered_text().contains("reply from initial"));
+    assert!(alternate.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"second private transcript\r");
+    assert!(pty.wait_for_rendered("reply from alternate", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    let first = initial.requests.lock().unwrap();
+    let second = alternate.requests.lock().unwrap();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert!(first[0].contains("first private transcript"));
+    assert!(second[0].contains("alternate-review-model"));
+    assert!(second[0].contains("second private transcript"));
+    assert!(!second[0].contains("first private transcript"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_available() {
     let dir = tempfile::tempdir().unwrap();
     let report = std::iter::once("report start".to_owned())

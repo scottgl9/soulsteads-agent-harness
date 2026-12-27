@@ -120,6 +120,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "Find and reopen a saved session"),
     ("/resume", "Open a saved session by ID"),
     ("/new", "Start a clean chat with this profile"),
+    ("/profiles", "Choose a profile for a new chat"),
     ("/stop", "Cancel active work"),
     ("/compact", "Summarize context"),
     ("/skill", "Use a skill"),
@@ -263,6 +264,12 @@ impl View {
     ) {
         let mut s = self.0.lock().unwrap();
         s.sessions = Some(sessions::Picker::new(recent, current));
+        s.dirty = true;
+    }
+
+    pub(crate) fn show_profiles(&self, choices: &[crate::terminal_config::ProfileChoice]) {
+        let mut s = self.0.lock().unwrap();
+        s.sessions = Some(sessions::Picker::profiles(choices));
         s.dirty = true;
     }
 
@@ -465,9 +472,13 @@ impl View {
                 match picker.key(k) {
                     sessions::KeyAction::Keep => (),
                     sessions::KeyAction::Close => s.sessions = None,
-                    sessions::KeyAction::Open(id) => {
+                    sessions::KeyAction::Open(command) => {
                         s.sessions = None;
-                        return Ok(Some(format!("/resume {id}")));
+                        return Ok(Some(command));
+                    }
+                    sessions::KeyAction::Profile(index) => {
+                        s.sessions = None;
+                        return Ok(Some(format!("\0profile:{index}")));
                     }
                 }
             }
@@ -481,6 +492,7 @@ impl View {
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
+                    KeyCode::F(7) => return Ok(Some("/profiles".into())),
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.recall_prompt(false)
                     }
@@ -520,6 +532,9 @@ impl View {
                         if text.split_whitespace().next() == Some("/copy") {
                             let note = s.copy_latest(&text);
                             s.push_notice(&note);
+                            return Ok(None);
+                        }
+                        if text.contains('\0') {
                             return Ok(None);
                         }
                         return Ok(Some(text));
@@ -945,11 +960,11 @@ impl State {
             }
             frame.render_widget(&self.editor, composer);
             let hints =
-                "  Enter send · F2 activity · F3/F4 turn · F6 sessions · PgUp/PgDn scroll · /help";
+                "  Enter send · F2 activity · F3/F4 turn · F6 sessions · F7 profiles · /help";
             let footer_text = if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nF6 sessions · PgUp/PgDn scroll".into()
+                "Enter send · Alt+Enter ↵\nF6 sessions · F7 profiles".into()
             } else if compact {
                 "Enter send · F6 sessions".into()
             } else if !self.session.is_empty() && footer.width >= 96 {

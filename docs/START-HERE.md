@@ -165,6 +165,20 @@ the active profile. Changing chats clears pending input and acknowledgements
 from the previous conversation. The picker shows up to 64 recent journals.
 The `sessions` CLI command lists IDs outside the picker.
 
+### Choose a saved model for a new chat
+
+Press F7 or enter `/profiles` to find private TOML profiles next to the
+active config. Filter by model, profile filename, or endpoint origin.
+Press Enter to review the full model and endpoint origin, then `y` to
+start a fresh chat. Escape returns to the current chat and its draft.
+The profile takes effect on the next turn. To continue an older chat,
+choose its original model profile before resuming.
+
+The picker uses the selected provider settings and keeps the active
+workspace and approvals. Candidates must match the non-provider
+configuration exactly. Named profile files should have mode 0600.
+Use `/config save` to create a compatible profile alongside the current one.
+
 ### Configure an LLM from the terminal
 
 Type `/config` in the native TUI. It displays the current model and endpoint

@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::Line,
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 use soulsteads_harness::journal::RecentSessions;
@@ -25,12 +25,21 @@ pub(super) struct Picker {
     page_size: usize,
     current: Option<String>,
     limited: bool,
+    mode: Mode,
+    review: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Sessions,
+    Profiles,
 }
 
 pub(super) enum KeyAction {
     Keep,
     Close,
     Open(String),
+    Profile(usize),
 }
 
 impl Picker {
@@ -62,6 +71,35 @@ impl Picker {
             page_size: 0,
             current: current.map(str::to_owned),
             limited: recent.limited,
+            mode: Mode::Sessions,
+            review: false,
+        }
+    }
+
+    pub(super) fn profiles(choices: &[crate::terminal_config::ProfileChoice]) -> Self {
+        Self {
+            entries: choices
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| Entry {
+                    id: (index + 1).to_string(),
+                    title: choice.model.clone(),
+                    model: choice.id.clone(),
+                    age: choice.origin.clone(),
+                    searchable: format!("{} {} {}", choice.model, choice.id, choice.origin)
+                        .to_lowercase(),
+                })
+                .collect(),
+            query: String::new(),
+            selected: 0,
+            page_size: 0,
+            current: choices
+                .iter()
+                .position(|choice| choice.active)
+                .map(|index| (index + 1).to_string()),
+            limited: false,
+            mode: Mode::Profiles,
+            review: false,
         }
     }
 
@@ -76,13 +114,31 @@ impl Picker {
 
     pub(super) fn key(&mut self, key: KeyEvent) -> KeyAction {
         match key.code {
-            KeyCode::Esc | KeyCode::F(6) => return KeyAction::Close,
-            KeyCode::Enter if self.page_size != 0 => {
+            KeyCode::Esc | KeyCode::F(6) | KeyCode::F(7) => return KeyAction::Close,
+            KeyCode::Char('y')
+                if self.review && self.page_size != 0 && key.modifiers.is_empty() =>
+            {
                 return self
                     .matching()
                     .nth(self.selected)
-                    .map_or(KeyAction::Keep, |entry| KeyAction::Open(entry.id.clone()));
+                    .map_or(KeyAction::Keep, |entry| {
+                        KeyAction::Profile(entry.id.parse().expect("profile index"))
+                    });
             }
+            KeyCode::Enter if !self.review && self.page_size != 0 => {
+                if self.mode == Mode::Profiles && self.matching().nth(self.selected).is_some() {
+                    self.review = true;
+                    self.page_size = 0;
+                    return KeyAction::Keep;
+                }
+                return self
+                    .matching()
+                    .nth(self.selected)
+                    .map_or(KeyAction::Keep, |entry| {
+                        KeyAction::Open(format!("/resume {}", entry.id))
+                    });
+            }
+            _ if self.review => {}
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
                 self.selected = (self.selected + 1).min(self.matching().count().saturating_sub(1))
@@ -112,6 +168,33 @@ impl Picker {
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect, compact: bool) {
+        if self.review {
+            let details = self.matching().nth(self.selected).map(|entry| {
+                Paragraph::new(vec![
+                    styled(format!("Model: {}", safe(&entry.title, 256, false)), INK),
+                    styled(format!("Endpoint: {}", safe(&entry.age, 200, false)), INK),
+                    styled("y starts fresh · Esc cancels", MUTED),
+                ])
+                .wrap(Wrap { trim: false })
+                .block(block(" Review new chat ", EDGE))
+            });
+            if let Some(details) = details {
+                self.page_size = usize::from(
+                    details.line_count(area.width.saturating_sub(2))
+                        <= usize::from(area.height.saturating_sub(2)),
+                );
+                if self.page_size == 0 {
+                    frame.render_widget(
+                        Paragraph::new("Enlarge to review the complete profile.\nEsc cancels.")
+                            .wrap(Wrap { trim: true }),
+                        area,
+                    );
+                } else {
+                    frame.render_widget(details, area);
+                }
+            }
+            return;
+        }
         let [filter, items, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -129,7 +212,11 @@ impl Picker {
         let mut lines = Vec::new();
         if entries.is_empty() {
             lines.push(styled(
-                if self.query.is_empty() {
+                if self.query.is_empty() && self.mode == Mode::Profiles {
+                    "  No compatible profiles"
+                } else if self.mode == Mode::Profiles {
+                    "  No matching profiles"
+                } else if self.query.is_empty() {
                     "  No saved sessions"
                 } else {
                     "  No matching sessions"
@@ -161,13 +248,17 @@ impl Picker {
                 ));
             }
         }
-        let title = if self.limited {
+        let title = if self.mode == Mode::Profiles {
+            " New chat profile "
+        } else if self.limited {
             " Recent sessions "
         } else {
             " Saved sessions "
         };
         frame.render_widget(Paragraph::new(lines).block(block(title, EDGE)), items);
-        let shortcuts = if compact {
+        let shortcuts = if self.mode == Mode::Profiles {
+            " ↑↓ · Enter review · Esc back"
+        } else if compact {
             " ↑↓ · Enter open · Esc back"
         } else {
             "  ↑/↓ select · Enter open · Esc back · /resume ID for older sessions"
@@ -179,7 +270,11 @@ impl Picker {
                     .get(self.selected)
                     .map_or_else(String::new, |entry| {
                         let short_id = entry.id.chars().take(8).collect::<String>();
-                        format!(" {} · {}", short_id, entry.model)
+                        if self.mode == Mode::Profiles {
+                            format!(" {}", safe(&entry.age, 120, false))
+                        } else {
+                            format!(" {} · {}", short_id, entry.model)
+                        }
                     }),
                 MUTED,
             ));

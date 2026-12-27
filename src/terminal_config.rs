@@ -197,6 +197,135 @@ fn safe_origin(raw: &str) -> String {
         .unwrap_or_else(|| "(not set or hidden for privacy)".into())
 }
 
+pub(crate) struct ProfileChoice {
+    pub id: String,
+    pub model: String,
+    pub origin: String,
+    pub configured_provider: ProviderConfig,
+    pub active: bool,
+}
+
+/// Numbered choices are snapshots of private profiles next to this config.
+/// Only provider values can change. A sibling config cannot add authority.
+pub(crate) fn profiles(
+    loaded: &Loaded,
+    current: Option<&str>,
+) -> Result<Vec<ProfileChoice>, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let path = loaded
+        .config_file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|_| "Could not open the private profile directory.")?;
+    let name = loaded
+        .config_file
+        .file_name()
+        .ok_or("Could not find the active profile.")?;
+    let base = private::open_read(&path, &path.join(name))
+        .map_err(|_| "Could not reopen the original profile.")?;
+    let mut source = String::new();
+    base.take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|_| "Could not read the original profile.")?;
+    if source.len() > MAX_BYTES || sha256_hex(source.as_bytes()) != loaded.source_sha256 {
+        return Err("The base profile changed. Reopen Harness to review the new configuration.");
+    }
+    let mut base: toml::Table =
+        toml::from_str(&source).map_err(|_| "Could not verify the original profile.")?;
+    base.remove("provider");
+    let uid = unsafe { libc::geteuid() };
+    let mut files = std::fs::read_dir(&path)
+        .map_err(|_| "Could not list the private profile directory.")?
+        .take(513)
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (name.len() <= 120
+                && name.ends_with(".toml")
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            .then_some(name)
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable();
+    if let Some(base_name) = name.to_str() {
+        if let Some(index) = files.iter().position(|name| name == base_name) {
+            let initial = files.remove(index);
+            files.insert(0, initial);
+        }
+    }
+    let mut choices = Vec::new();
+    for id in files.into_iter().take(64) {
+        let Ok(file) = private::open_read(&path, &path.join(&id)) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else { continue };
+        if meta.uid() != uid
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.len() > MAX_BYTES as u64
+        {
+            continue;
+        }
+        let mut text = String::new();
+        if file
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || text.len() > MAX_BYTES
+        {
+            continue;
+        }
+        let Ok(mut candidate) = toml::from_str::<toml::Table>(&text) else {
+            continue;
+        };
+        let Some(toml::Value::Table(provider)) = candidate.remove("provider") else {
+            continue;
+        };
+        if candidate != base {
+            continue;
+        }
+        let Ok(parsed) = toml::Value::Table(provider.clone()).try_into::<ProviderConfig>() else {
+            continue;
+        };
+        let (Ok(model), Ok(origin)) = (parsed.resolve_model(), parsed.resolve_base_url()) else {
+            continue;
+        };
+        if needs_setup(&parsed, None) {
+            continue;
+        }
+        let Some(url) = endpoint(&origin) else {
+            continue;
+        };
+        if !model_id(&model)
+            || parsed.api_key_env.is_some() && url.scheme() != "https" && !loopback(&url)
+        {
+            continue;
+        }
+        let mut compatible = loaded.config.clone();
+        compatible.provider = parsed.clone();
+        if compatible.validate().is_err() {
+            continue;
+        }
+        choices.push(ProfileChoice {
+            active: current.map_or_else(|| name == std::ffi::OsStr::new(&id), |name| name == id),
+            id,
+            model,
+            origin: url.origin().ascii_serialization(),
+            configured_provider: parsed,
+        });
+        if choices.len() == 24 {
+            break;
+        }
+    }
+    Ok(choices)
+}
+
 pub(crate) fn needs_setup(p: &ProviderConfig, override_model: Option<&str>) -> bool {
     p.resolve_base_url().is_err()
         || override_model.filter(|m| !m.trim().is_empty()).is_none() && p.resolve_model().is_err()
