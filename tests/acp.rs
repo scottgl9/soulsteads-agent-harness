@@ -1328,7 +1328,6 @@ async fn acp_fork_preserves_context_and_title_updates_stay_with_one_session() {
             assert!(init.agent_capabilities.session_capabilities.title.is_some());
             let parent = new_session(&client, &setup.workspace()).await?;
             prompt(&client, &parent, text("parent-only setup")).await?;
-            client.send_request(s::CloseSessionRequest::new(second)).block_task().await?;
             let source = std::fs::read(setup.session_path(&parent)).unwrap();
             let title = client
                 .send_request(s::SetSessionTitleRequest::new(
