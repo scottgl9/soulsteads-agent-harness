@@ -4,12 +4,13 @@
 
 The [earlier assessment](OPENCODE-PARITY.md) covered six workflows. It established useful overlap, but it did not exercise OpenCode’s Rust client directly. This investigation adds a build of that client, side-by-side terminal and editor runs, and a source review of the features behind them. It does not certify identical behavior across every provider, editor, operating system or plugin.
 
-**Two changes are now on the Harness branch.** Tool-free editor sessions keep their project association, and the terminal has local transcript search and scrollable help. The next opportunities are bringing selected text from an editor, reviewing a change before approval and branching from an earlier answer. Harness already has useful building blocks for each.
+**Three gaps have been addressed on the Harness branch.** Tool-free editor conversations keep their project, terminal users can search earlier answers, and editors can send unsaved text without giving the agent file access. The most useful work still open is clearer change review, branching from a selected turn and showing exactly what changes when choosing a model.
 
 | Result | Verification |
 | --- | --- |
 | [Fixed project association][h-cwd] | Repeated the original editor failure. A new no-tool session could be titled and listed. It reopened and forked in the correct project and rejected all three attempts to load, resume or fork in a different subdirectory. |
-| [Added terminal search and improved help][h-find] | In a real terminal, Ctrl-F found a word in a prompt and a reply. Both directions worked across resize. Escape restored the draft. `/find fixture` worked from the empty composer. Search and help made zero extra provider requests. All 30 terminal regression tests passed. |
+| [Added terminal search and improved help][h-find] | In a real terminal, Ctrl-F found a word in a prompt and a reply. Both directions worked across resize. Escape restored the draft. `/find fixture` worked from the empty composer. Search and help made zero extra provider requests. The [workspace label follow-up][h-label] clarified tool-free chats and brought the passing terminal suite to 31 tests. |
+| [Accepted inline selections][h-selection] | All three local models read a unique code in an unsaved excerpt and recalled it after the ACP process restarted. No tools were granted. The source URI appeared in neither the journal nor replay. [Limits and example](PROTOCOLS.md#send-selected-text-from-an-editor) |
 
 [What we ran](#what-we-ran) · [Terminal](#terminal-and-session-history) · [Editors](#editors-and-acp) · [Coding](#editing-and-running-code) · [Models](#models-and-context) · [Extensions](#delegation-and-integrations) · [Next steps](#recommended-order) · [Repeat the checks](#repeat-the-checks)
 
@@ -26,15 +27,23 @@ The comparison follows what a user can do. A capability exposed only by a comman
 
 ## What we ran
 
+These results describe the compared baselines unless a follow-up is marked. The fixes above are on the development branch. Check your installed build before relying on them.
+
 | Check | Observed behavior |
 | --- | --- |
 | **Ran** · Clean start and navigation | Both Rust clients opened in disposable Linux terminals at 108×30. OpenCode `/models`, Harness `/model`, and both clients’ `/sessions` and `/help` ran without an inference request. At 42×14, Harness still showed the selected profile and picker controls. Its help scrolled to the trailing keyboard tips, hiding the command list. |
 | **Ran** · Find text | A loopback fixture returned a known answer. With OpenCode’s `experimental.session-find` enabled, `/find` reported **1 of 2** for a word in the prompt and response, including after resize. The feature is gated in [the Rust client][oc-actions]. Baseline Harness reported an unknown command and made no extra model request. |
 | **Ran** · Editor lifecycle | The Rust OpenCode adapter initialized, created a session, switched modes, listed, forked an empty session, closed and deleted the test child, then closed and resumed the parent. No model call was needed. Harness switched between two explicitly configured model choices, completed a loopback prompt, forked, closed and resumed. It returned `-32601` for `session/set_mode`, consistent with its advertised controls. |
 | **Ran** · Editor selection | An ACP text resource carried a unique marker for a nonexistent test file. OpenCode passed the embedded text to the local fixture. Harness advertised `embeddedContext=false` and rejected the block with `-32602` before dispatch. A plain text prompt still worked. |
-| **Ran** · Project identity | With `tools = []`, a successful Harness prompt was followed by a failed rename, zero inventory results and a project mismatch on reattachment. A second run granting only `read_file` behaved correctly. Details below. |
-| **Ran** · Harness regression suite | At the baseline, 947 tests passed, zero failed, and one live test was skipped by default. We ran that test separately against three local models and checked the artifacts and recorded permission counts. |
+| **Ran** · Project identity | With `tools = []`, a successful Harness prompt was followed by a failed rename, zero inventory results and successful reattachment from the wrong subdirectory. A second run granting only `read_file` behaved correctly. Details below. |
+| **Ran** · Harness regression suite | The baseline passed 947 tests. With inline editor selections, 954 passed and zero failed. One live test was skipped by default in both runs. We ran it separately against three local models and checked the artifacts and recorded permission counts. |
 | **Ran** · Real local inference | On Qwen4, Halogen Qwen 3.8 Flash Next and Qwen38, the official Rust ACP client received exactly one permission request for each of allow, reject and cancel. Only the approved file existed. Its bytes were exactly `RS_ACP_OK 3306`. Cancel returned `Cancelled`. This qualifies Harness on those endpoints, without ranking model quality or speed. |
+
+### Editor and command-line follow-ups
+
+- **Neovim.** The [documented adapter](EDITORS.md) launched through `soulsteads-harness neovim` in an isolated configuration using Neovim 0.12.5 and CodeCompanion 20.2.0. A two-turn conversation with Halogen produced the correct first calculation and a second result based on the first. Both turns shared one journal with no tool attempts. CodeCompanion sent ordinary prompts. The inline resource tests used a separate protocol client.
+- **Harness CLI.** `run --format jsonl` returned a structured session ID. From separate processes, `sessions`, `show` and `fork` worked without a provider request. The parent journal was byte-identical after forking. The diagnostic summary did not include our synthetic prompt marker.
+- **OpenCode CLI.** `run --standalone --format json --title` created a named session. `session list --format json` found it. `session export` included the test prompt and `session export --sanitize` removed that marker. This one marker is not a general guarantee of redaction. A new `run --session … --fork` prompted a child successfully.
 
 ### The project association bug
 
@@ -58,8 +67,20 @@ The [engine](../src/lib.rs) omits the workspace from the authority granted to a 
 | --- | --- | --- |
 | **Ran + source** · Session operations | [Dispatch][oc-acp] includes delete and mode selection. Renaming is a TUI action. No `session/set_title` handler appeared in this Rust dispatcher. | [ACP operations](PROTOCOLS.md#session-operations) include new, prompt, list, load, resume, cancel, close, fork and title. Deletion and mode selection are missing. Treat deletion separately from closing and retain recoverable evidence. |
 | **Ran + source** · Model and effort | [Config options][oc-options] include model, mode and effort when the selected model offers variants. | [Configured model choices](PROTOCOLS.md#model-providers) can change between turns on one attachment. [Reasoning effort](reasoning-effort.md) supports fixed and adaptive policies, but the editor cannot select it the same way. A fresh process starts with the configured model. |
-| **Ran + source** · Files and context | [Content conversion][oc-content] accepts embedded text and resource references. Initialization advertised image input, additional directories and client-supplied HTTP MCP. | Harness accepts text and optional inline images under bounds. It binds to one permitted workspace. [Client-supplied MCP](PROTOCOLS.md#client-supplied-mcp-trusted-stdio-clients-only) requires explicit opt-in and accepts stdio commands. Operator-configured HTTP MCP is a different path. A bounded text selection is the smallest useful extension. |
+| **Ran + source** · Files and context | [Content conversion][oc-content] accepts embedded text and resource references. Initialization advertised image input, additional directories and client-supplied HTTP MCP. | Harness accepts text and optional inline images under bounds. It binds to one permitted workspace. [Client-supplied MCP](PROTOCOLS.md#client-supplied-mcp-trusted-stdio-clients-only) requires explicit opt-in and accepts stdio commands. Operator-configured HTTP MCP is a different path. The [follow-up][h-selection] accepts inline text selections. Broader resource types and additional directories remain separate decisions. |
 | **Source** · Interactive updates | [Turn translation][oc-turn] includes child work and usage. [Elicitation][oc-forms] handles supported forms. Mid-turn steering uses `_session/steering`. | Harness has tool progress and approval, optional [WebSocket transport](PROTOCOLS.md#acp-over-websocket) and `_soulsteads/steer`. The extension names are distinct. Verify child progress, usage and non-secret questions in a real editor before advertising equivalence. |
+
+## Command-line coverage
+
+The following is a map of user tasks across the two binaries. We checked the compiled help for these command groups. The runs above identify which ones we also exercised.
+
+| Task | OpenCode native | Harness and remaining work |
+| --- | --- | --- |
+| Start work from a script | `run` supports an agent, model variant, file, worktree, title, fork and archived session. | `run` accepts stdin, explicit model and workspace, images, a session ID, approval options and text or JSONL output. File selection, branching and choosing a role are separate workflows. |
+| Inspect settings and connect | `debug config`, `debug paths`, `models`, `auth` and `mcp` cover inspection, login and connection management. | `capabilities`, `settings`, private TOML profiles, terminal setup and protocol-specific checks cover parts of this. A single redacted view of the selected profile, effective paths and capability mismatches would simplify support. |
+| Review usage | `stats` can group by project, model and tool and emit JSON. | `show`, `observe`, `context preview` and the session journal surface per-run evidence. An opt-in local aggregate would help owners compare usage across sessions without exporting conversations. |
+| Manage a service or peer | `service`, `serve`, `machine` and `pair` support a managed server and clients. | `acp` supports stdio and an opt-in listener. `a2a` provides peer operations. Keep machine enrollment in optional management tools and preserve local startup without a daemon. |
+| Recover interrupted work | Commands for session history, continuation, export and import. | `jobs`, `children`, `watch`, `cancel-run` and explicit interrupted-attempt acknowledgement cover operational recovery. A guided view could connect the commands to the affected turn without resubmitting a side effect. |
 
 ## Editing and running code
 
@@ -98,7 +119,7 @@ The [engine](../src/lib.rs) omits the workspace from the authority granted to a 
 | --- | --- | --- |
 | 1 · Fixed | Tool-free editor conversations stay in their project. | Rename, list, reload, resume and fork after restarting the client. A different subdirectory is refused. Parent bytes and effective grants stay unchanged. |
 | 2 · Implemented | Find a previous answer and understand the available commands. | Search loaded prompts and replies without contacting a provider. Navigate both directions. Preserve a draft and the match on resize. Escape closes search. Help remains usable at 42×14. |
-| 3 · Editor context | Ask about an unsaved selection without granting filesystem access. | Accept bounded text already supplied by the editor. Treat labels and content as untrusted. Never dereference an arbitrary path or URL. Reject oversized and unsupported blocks before a model call. |
+| 3 · Implemented | Ask about an unsaved selection without granting filesystem access. | Accept bounded text already supplied by the editor. Treat labels and content as untrusted. Never dereference an arbitrary path or URL. Reject oversized and unsupported blocks before a model call. |
 | 4 · Reviewed changes | Understand exactly which lines a tool would change. | Show one consistent diff for the same proposed edits in terminal and ACP. Test duplicate matches, edits made during review, cancellation, partial failure and narrow panes. |
 | 5 · Session actions | Rename and branch from the transcript, then inspect changes by turn. | Reuse admitted journal operations. Keep the parent unchanged, distinguish file restoration from conversation history and block stale restores. |
 | 6 · Model confidence | Know which endpoint will receive a prompt and why a feature is unavailable. | Exercise two local model profiles, a model without vision, a refused stream and a dropped connection. Never silently change the selected provider or replay a tool. |
@@ -115,9 +136,11 @@ Larger changes such as automatic workspace snapshots, new provider protocols, re
 
 ### Limits
 
-This was a Linux comparison of selected workflows and a broader code review. It did not qualify hosted credentials, all provider variants, real editor extensions, full plugin compatibility, every terminal emulator, non-Linux packaging or OpenCode’s separate desktop projects. The local model trials exercised Harness. The side-by-side terminal and protocol checks used synthetic providers. No performance or security-equivalence claim follows from these tests.
+This was a Linux comparison of selected workflows and a broader code review. It did not qualify hosted credentials, all provider variants, editors beyond the stated Neovim scenario, full plugin compatibility, every terminal emulator, non-Linux packaging or OpenCode’s separate desktop projects. The local model trials exercised Harness. The side-by-side terminal and protocol checks used synthetic providers. No performance or security-equivalence claim follows from these tests.
 
 [h-base]: https://github.com/soulsteads/soulsteads-agent-harness/tree/ef3f12c4d924edc3152492f6fa8550f2f0f60302
+[h-label]: https://github.com/soulsteads/soulsteads-agent-harness/commit/baa08a6bfd42d959a16ed25bc7189d9353b4f6db
+[h-selection]: https://github.com/soulsteads/soulsteads-agent-harness/commit/01942370c36b2de8d70667849af259ceaf4b9026
 [h-cwd]: https://github.com/soulsteads/soulsteads-agent-harness/commit/9747cb51b98a073fd47075dbbd542bf8d6a71a3a
 [h-find]: https://github.com/soulsteads/soulsteads-agent-harness/commit/ea6bd79fdf8b92a5bd46749565d11130d098c80d
 [oc-cli]: https://github.com/anomalyco/opencode/blob/67ce63eaccd2e987ab078c60cf651a575896dedc/packages/cli-rs/README.md

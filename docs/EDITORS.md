@@ -116,3 +116,8 @@ progress indicator. Use the harness's local session inspection to confirm
 terminal state. When an editor opens an earlier session, ACP `session/load`
 replays historical updates and `session/resume` attaches silently. Editor
 support for those methods varies by client version.
+
+Other ACP clients may send [selected text](PROTOCOLS.md#send-selected-text-from-an-editor)
+directly from an unsaved buffer. This requires no file grant. The editor
+decides whether it sends text, a link or an inline resource. Check its
+attachment preview before including private material.

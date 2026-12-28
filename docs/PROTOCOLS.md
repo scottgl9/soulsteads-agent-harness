@@ -76,6 +76,41 @@ The default transport is ACP v1 stdio. Standard output carries protocol frames.
 [A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
 also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 
+### Send selected text from an editor
+
+Harness advertises `promptCapabilities.embeddedContext`. For a selection
+or unsaved buffer, send an ACP `resource` block with a nonempty URI and
+inline UTF-8 text. For example, this array can be the `prompt` field of
+`session/prompt`.
+
+```json
+[
+  { "type": "text", "text": "What would this function return?" },
+  {
+    "type": "resource",
+    "resource": {
+      "uri": "untitled:example.rs",
+      "mimeType": "text/plain",
+      "text": "fn answer() -> i32 { 6 * 7 }"
+    }
+  }
+]
+```
+
+The editor supplies the actual text. Harness does not open the file, fetch
+the URI or include the URI in the excerpt. It sends the selected text to
+the model as untrusted user content and records it in the private session
+journal. Loading the session replays the excerpt as ordinary text. Only
+select content you want to share with the configured model and retain
+in that conversation.
+
+All inline selections together can use 64 KiB of UTF-8 text including
+their labels and separators. The entire joined prompt must fit in 1 MiB.
+Configured model context limits still apply. Binary resources, ambiguous
+text and blob combinations, and selections addressed only to the user
+are refused. A `resource_link` remains a name and URI reference. It does
+not attach contents. Images have [separate requirements](#chat-completions-default).
+
 ### Session operations
 
 | Request | What it does |
