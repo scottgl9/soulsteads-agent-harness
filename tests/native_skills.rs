@@ -200,14 +200,168 @@ fn hermes_categories_and_offer_filters_preserve_the_one_turn_manual_option() {
     assert!(!fallback.system_prompt.contains("Track the queue."));
 }
 
+#[tokio::test]
+async fn openclaw_workspace_names_select_one_pinned_package_without_directory_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let first = package(dir, "archive", "", "placeholder");
+    let second = package(dir, "team/ledger", "", "Second package");
+    let fallback = package(dir, "team/notes", "", "placeholder");
+    fs::write(
+        first.join("SKILL.md"),
+        "---\nname: ledger\ndescription: First package.\n---\nRead {baseDir}/job.md.",
+    )
+    .unwrap();
+    fs::write(first.join("job.md"), "ALDER-42").unwrap();
+    fs::write(second.join("job.md"), "WILLOW-67").unwrap();
+    fs::write(
+        fallback.join("SKILL.md"),
+        "---\ndescription: Notes.\n---\nFrom notes.",
+    )
+    .unwrap();
+    let e = offline(dir, CLAW);
+    let set = e.skills.as_ref().unwrap();
+    let names: Vec<_> = set
+        .skills
+        .iter()
+        .map(|s| (s.name.as_str(), s.dir_name.as_str()))
+        .collect();
+    assert_eq!(names, [("ledger", "archive"), ("notes", "team/notes")]);
+    assert_eq!(set.diagnostics.len(), 1);
+    assert_eq!(set.diagnostics[0].code, "duplicate_name");
+    let activate = e.registry.get("skill_activate").unwrap();
+    let read = e.registry.get("skill_read").unwrap();
+    let cancel = CancellationToken::new();
+    let text = activate
+        .call(&json!({"name":"ledger"}), &cancel)
+        .await
+        .unwrap()
+        .text;
+    assert!(text.contains(first.join("job.md").to_str().unwrap()));
+    let file = |name: &str, root: &Path| json!({"skill":name,"path":root.join("job.md")});
+    assert!(read
+        .call(&file("ledger", &first), &cancel)
+        .await
+        .unwrap()
+        .text
+        .contains("ALDER-42"));
+    assert!(read.call(&file("ledger", &second), &cancel).await.is_err());
+    for alias in ["archive", "team/ledger", "team/notes"] {
+        assert!(activate
+            .call(&json!({"name":alias}), &cancel)
+            .await
+            .is_err());
+        assert!(read.call(&file(alias, &first), &cancel).await.is_err());
+    }
+    let portable = offline(dir, "[skills]\nroots=['skills']");
+    assert!(portable
+        .skills
+        .as_ref()
+        .unwrap()
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "name_mismatch"));
+    fs::rename(first, dir.join("skills/moved")).unwrap();
+    assert_ne!(
+        set.pins(),
+        offline(dir, CLAW).skills.as_ref().unwrap().pins()
+    );
+    assert!(activate
+        .call(&json!({"name":"ledger"}), &cancel)
+        .await
+        .is_err());
+}
+
+#[test]
+fn openclaw_invocation_strings_preserve_manual_and_automatic_visibility() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (idx, (yes, no)) in [
+        ("TrUe", " False "),
+        ("yes", "no"),
+        ("1", "0"),
+        ("ON", "OFF"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (mode, value) in [("manual", yes), ("automatic", no)] {
+            let fields =
+                format!("user-invocable: '{value}'\ndisable-model-invocation: \"{value}\"");
+            package(
+                dir,
+                &format!("{mode}-{idx}"),
+                &fields,
+                "Only one invocation mode",
+            );
+        }
+    }
+    package(
+        dir,
+        "neither",
+        "user-invocable: 'false'\ndisable-model-invocation: 'true'",
+        "Unavailable",
+    );
+    let e = offline(dir, CLAW);
+    let set = e.skills.as_ref().unwrap();
+    assert_eq!(set.skills.len(), 8, "{:?}", set.diagnostics);
+    assert_eq!(set.diagnostics[0].code, "not_invocable");
+    for s in &set.skills {
+        assert_eq!(s.user_invocable, s.name.starts_with("manual-"));
+        assert_eq!(s.model_invocable, s.name.starts_with("automatic-"));
+    }
+}
+
+#[test]
+fn openclaw_csv_requirements_keep_bounds_and_require_all_declared_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let metadata = r#"metadata: {openclaw: {os: 'linux, darwin', requires: {bins: 'first-cli, second-cli', anyBins: 'missing-cli, present-cli', env: 'FIRST, SECOND', config: 'first.key, second.key'}}}"#;
+    package(dir, "review", metadata, "Review");
+    let available = format!("{CLAW}[skills.available]\nbinaries=['first-cli','second-cli','present-cli']\nenvironment_variables=['FIRST','SECOND']\nenabled_config=['first.key','second.key']");
+    let e = offline(dir, &available);
+    assert_eq!(e.skills.as_ref().unwrap().skills.len(), 1);
+    assert!(!e.policy.granted_tools.contains("run_command"));
+    for absent in ["second-cli", "present-cli", "SECOND", "second.key"] {
+        let blocked = offline(dir, &available.replace(absent, "missing-entry"));
+        assert_eq!(
+            blocked.skills.as_ref().unwrap().diagnostics[0].code,
+            "missing_requirements",
+            "{absent}"
+        );
+    }
+    let many = ["first-cli"; 129].join(",");
+    for (idx, invalid) in [
+        format!("'{many}'"),
+        "'first-cli,,second-cli'".into(),
+        "['first-cli,second-cli']".into(),
+        "['first-cli',false]".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        package(
+            dir,
+            &format!("bad-{idx}"),
+            &format!("metadata: {{openclaw: {{requires: {{bins: {invalid}}}}}}}"),
+            "Skip",
+        );
+    }
+    let bounded = offline(dir, &available);
+    let set = bounded.skills.as_ref().unwrap();
+    assert_eq!(set.skills.len(), 1);
+    assert_eq!(set.diagnostics.len(), 4);
+}
+
 #[test]
 fn invalid_ambiguities_do_not_silently_change_invocation_policy() {
     let tmp = tempfile::tempdir().unwrap();
     for (i, fields) in [
         "user-invocable: false\nuser-invocable: true",
-        "disable-model-invocation: 'false'",
+        "disable-model-invocation: 'false-ish'",
         "disable-model-invocation: null",
         "metadata: {openclaw: {always: 1}}",
+        "metadata: {openclaw: {always: 'true'}}",
         "metadata: {openclaw: {requires: {bins: [false]}}}",
         "metadata: {openclaw: {requires: {env: [A], env: [B]}}}",
         "metadata: &base {openclaw: {}}",
@@ -224,7 +378,7 @@ fn invalid_ambiguities_do_not_silently_change_invocation_policy() {
     let e = offline(tmp.path(), CLAW);
     let set = e.skills.as_ref().unwrap();
     assert!(set.skills.is_empty(), "{:?}", set.skills);
-    assert_eq!(set.diagnostics.len(), 11);
+    assert_eq!(set.diagnostics.len(), 12);
 }
 
 #[test]

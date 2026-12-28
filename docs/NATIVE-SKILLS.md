@@ -66,6 +66,10 @@ model calls need approval and manual chat activation is unavailable. Use
 
 ## OpenClaw behavior
 
+- Invoke a workspace skill by its declared `name`. For example, a package at
+  `ops/checkout/SKILL.md` with `name: review-ledger` is selected with
+  `/skill review-ledger`. When the name is missing, use the folder name
+  (`checkout`). A folder and its path do not create additional aliases.
 - `metadata` accepts a YAML mapping or a JSON5 object. JSON5 permits
   comments, unquoted identifiers, single quotes and trailing commas. Put
   multiline objects on indented continuation lines. The surrounding header
@@ -77,6 +81,9 @@ model calls need approval and manual chat activation is unavailable. Use
   selected package's resources available for that turn. The shared engine
   and subsequent runs keep the original visibility rules. A2A cards only
   advertise skills eligible for both user and model invocation.
+  Both invocation flags accept booleans and the case-insensitive strings
+  `true`/`false`, `yes`/`no`, `on`/`off` or `"1"`/`"0"`. Invalid flags
+  skip the package. The nested `always` flag requires a boolean.
 - Harness expands `{baseDir}` in a verified body. `skill_read` accepts the
   expanded path or a path relative to the package. Both go through the same
   bounded, descriptor-relative reader. Scripts are never executed.
@@ -85,7 +92,9 @@ model calls need approval and manual chat activation is unavailable. Use
   `requires.bins` entry and at least one listed `requires.anyBins` must be
   available. Harness checks executable filenames on absolute directories
   in `PATH` without starting programs. Operators can also declare available
-  binary names. Each requirement list accepts up to 128 names.
+  binary names. For `os` and each requirement, supply an array of strings
+  or a comma-separated string such as `bins: "git, jq"`. Each list accepts
+  up to 128 nonempty names. Array items are never split on commas.
 - `requires.env` and `requires.config` match explicit declarations. Supply
   **names only**. Harness never reads a provider credential to satisfy a
   skill, parses `openclaw.json` or injects values into commands. Optional
@@ -148,8 +157,9 @@ A skill package ends discovery below its own directory. Hidden directories,
 Python environments and dependency caches are excluded from native scans.
 The first eligible package of a given name wins, in configured root order
 and filename order within a root. A missing native name defaults to its
-directory name. OpenClaw uses the portable slug and directory-match
-rules. Hermes accepts 1–64 ASCII letters, digits, underscores and hyphens.
+directory name. OpenClaw uses the portable slug rules. Only portable skills
+require matching names and folders. Hermes accepts 1–64 ASCII letters,
+digits, underscores and hyphens.
 
 The default limits allow six category levels, 256 entries across the
 categories in each root, 256 entries within a package, 64 skills, an 8 KiB

@@ -69,6 +69,18 @@ fn flag(fields: &Mapping, key: &str, default: bool) -> Result<bool, PErr> {
         None => Ok(default),
         Some(Node::True) => Ok(true),
         Some(Node::False) => Ok(false),
+        // OpenClaw parses the two invocation switches as text. The nested
+        // metadata.openclaw.always gate requires a real boolean.
+        Some(Node::Text(value))
+            if matches!(key, "user-invocable" | "disable-model-invocation")
+                && !value.chars().any(char::is_control) =>
+        {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Ok(true),
+                "false" | "no" | "off" | "0" => Ok(false),
+                _ => Err(bad(format!("expected boolean for {key}"))),
+            }
+        }
         _ => Err(bad(format!("expected boolean for {key}"))),
     }
 }
@@ -80,7 +92,23 @@ fn names<'a>(fields: &'a Mapping, key: &str) -> Result<Vec<&'a str>, PErr> {
         None => vec![],
         _ => return Err(bad(format!("expected names for {key}"))),
     };
-    if list.len() > 128
+    checked_names(list, key)
+}
+
+const MAX_NAMES: usize = 128;
+
+/// OpenClaw splits only scalar requirements. Array elements are already
+/// individual names. Keep the same size and malformed-entry checks for both.
+fn openclaw_names<'a>(fields: &'a Mapping, key: &str) -> Result<Vec<&'a str>, PErr> {
+    let list = match fields.get(key) {
+        Some(Node::Text(s)) => checked_names(s.split(',').take(MAX_NAMES + 1).collect(), key)?,
+        _ => names(fields, key)?,
+    };
+    Ok(list.into_iter().map(str::trim).collect())
+}
+
+fn checked_names<'a>(list: Vec<&'a str>, key: &str) -> Result<Vec<&'a str>, PErr> {
+    if list.len() > MAX_NAMES
         || list.iter().any(|name| {
             name.len() > 1024 || name.trim().is_empty() || name.chars().any(char::is_control)
         })
@@ -169,19 +197,21 @@ impl Availability {
         }) {
             return Err(bad("unsupported OpenClaw metadata field"));
         }
-        platform(&names(options, "os")?)?;
+        platform(&openclaw_names(options, "os")?)?;
         if !flag(options, "always", false)? {
             let requires = mapping(options, "requires", &empty)?;
-            let any = names(requires, "anyBins")?;
+            let any = openclaw_names(requires, "anyBins")?;
             if requires
                 .keys()
                 .any(|k| !matches!(k.as_str(), "bins" | "anyBins" | "env" | "config"))
-                || !names(requires, "bins")?.iter().all(|b| self.binary(b))
+                || !openclaw_names(requires, "bins")?
+                    .iter()
+                    .all(|b| self.binary(b))
                 || (!any.is_empty() && !any.iter().any(|b| self.binary(b)))
-                || !names(requires, "env")?
+                || !openclaw_names(requires, "env")?
                     .iter()
                     .all(|v| self.environment_variables.contains(*v))
-                || !names(requires, "config")?
+                || !openclaw_names(requires, "config")?
                     .iter()
                     .all(|k| self.enabled_config.contains(*k))
             {

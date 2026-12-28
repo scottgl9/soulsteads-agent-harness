@@ -548,7 +548,8 @@ fn parse_skill_md(
             ));
         }
     }
-    if config.format != SkillFormat::Hermes && name != dir_name {
+    // Native workspace names can differ from the on-disk package leaf.
+    if config.format == SkillFormat::Portable && name != dir_name {
         return Err((
             "name_mismatch",
             format!("name `{name}` must equal the skill directory name `{dir_name}`"),
