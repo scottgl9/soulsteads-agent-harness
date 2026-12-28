@@ -249,9 +249,16 @@ struct Files {
     bytes: usize,
 }
 
+#[derive(PartialEq)]
+enum Guidance {
+    Missing,
+    Empty,
+    Present,
+}
+
 impl Files {
     /// Missing files are optional. Any existing file we cannot verify is an error.
-    fn push(&mut self, dir: &Dir, scope: &str, path: &Path) -> Result<bool, HarnessError> {
+    fn push(&mut self, dir: &Dir, scope: &str, path: &Path) -> Result<Guidance, HarnessError> {
         let rel = path
             .to_str()
             .filter(|s| !s.chars().any(char::is_control))
@@ -259,7 +266,7 @@ impl Files {
         let label = format!("{scope}:{rel}");
         let err = |e: io::Error| bad(format!("cannot read {label} ({e})"));
         let file = match dir.open_file(path, libc::O_RDONLY, 0, None) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Guidance::Missing),
             other => other.map_err(err)?,
         };
         let meta = file.metadata().map_err(err)?;
@@ -286,7 +293,7 @@ impl Files {
             text
         };
         if text.is_empty() {
-            return Ok(false);
+            return Ok(Guidance::Empty);
         }
         // Hermes skips identical AGENTS files repeated down the directory chain.
         if scope == "hermes-project"
@@ -295,14 +302,14 @@ impl Files {
                 .is_some_and(|n| n == "AGENTS.md" || n == "AGENTS.override.md" || n == "agents.md")
             && !self.agents_seen.insert(sha256_hex(text.as_bytes()))
         {
-            return Ok(true);
+            return Ok(Guidance::Present);
         }
         self.sources.push(InstructionSource {
             label: label.clone(),
             text: format!("## {label}\n\n{text}"),
             sha256: sha256_hex(raw.as_bytes()),
         });
-        Ok(true)
+        Ok(Guidance::Present)
     }
 
     fn hermes_project(&mut self, project: &Dir, cwd: &Path) -> Result<(), HarnessError> {
@@ -311,23 +318,30 @@ impl Files {
             .map_err(|e| bad(format!("cannot open project_subdir ({e})")))?;
         let dirs: Vec<_> = cwd.ancestors().collect();
         let mut load = |path: &Path| self.push(project, "hermes-project", path);
-        for dir in &dirs {
+        // Hermes selects the nearest existing file before checking its
+        // contents. An empty file falls through to the AGENTS chain.
+        'hermes: for dir in &dirs {
             for name in [".hermes.md", "HERMES.md"] {
-                if load(&dir.join(name))? {
-                    return Ok(());
+                match load(&dir.join(name))? {
+                    Guidance::Missing => continue,
+                    Guidance::Empty => break 'hermes,
+                    Guidance::Present => return Ok(()),
                 }
             }
         }
         let mut found = false;
         for dir in dirs.iter().rev() {
             for name in ["AGENTS.override.md", "AGENTS.md", "agents.md"] {
-                if load(&dir.join(name))? {
+                if load(&dir.join(name))? == Guidance::Present {
                     found = true;
                     break;
                 }
             }
         }
-        if found || load(&cwd.join("CLAUDE.md"))? || load(&cwd.join("claude.md"))? {
+        if found
+            || load(&cwd.join("CLAUDE.md"))? == Guidance::Present
+            || load(&cwd.join("claude.md"))? == Guidance::Present
+        {
             return Ok(());
         }
         load(&cwd.join(".cursorrules"))?;

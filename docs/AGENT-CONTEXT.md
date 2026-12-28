@@ -69,7 +69,8 @@ the first group with nonempty guidance.
 
 1. Search upward from the selected subdirectory for `.hermes.md` or
    `HERMES.md`, preferring the dotfile within a directory. Remove any
-   leading YAML frontmatter from that file.
+   leading YAML frontmatter from that file. If the nearest file is empty,
+   move to the AGENTS chain and skip any other Hermes files.
 2. Walk from the project root down to the subdirectory. Take the first
    nonempty `AGENTS.override.md`, `AGENTS.md` or `agents.md` per directory
    and skip repeated content.

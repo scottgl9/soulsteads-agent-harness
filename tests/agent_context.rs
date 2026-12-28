@@ -165,6 +165,29 @@ fn hermes_nearest_project_file_wins_then_agents_chain_then_claude_then_cursor() 
     assert!(text.find("rule A").unwrap() < text.find("rule B").unwrap());
 }
 
+fn check_empty_hermes_dotfile(shadowed: &str, contents: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(dir, "profile/SOUL.md", "Persona");
+    write(dir, shadowed, "shadowed guidance");
+    write(dir, "project/app/sub/.hermes.md", contents);
+    write(dir, "project/app/sub/AGENTS.md", "local guidance");
+
+    let e = engine(dir, HERMES).unwrap();
+    assert!(e.system_prompt.contains("local guidance"));
+    assert!(!e.system_prompt.contains("shadowed guidance"));
+}
+
+#[test]
+fn empty_hermes_dotfile_skips_parent_hermes_file() {
+    check_empty_hermes_dotfile("project/HERMES.md", "");
+}
+
+#[test]
+fn empty_hermes_dotfile_skips_sibling_hermes_file() {
+    check_empty_hermes_dotfile("project/app/sub/HERMES.md", " \r\n");
+}
+
 #[test]
 fn untrusted_paths_and_invalid_mix_of_options_are_refused() {
     let tmp = tempfile::tempdir().unwrap();
