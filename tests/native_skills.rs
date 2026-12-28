@@ -657,3 +657,185 @@ async fn a2a_card_only_exposes_skills_enabled_for_both_user_and_model() {
     assert!(!body.contains("automatic"));
     assert!(!body.contains("Never expose this body"));
 }
+
+#[tokio::test]
+async fn hermes_templates_expand_only_verified_native_bodies_and_resources_stay_confined() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let body = "Read ${HERMES_SKILL_DIR}/note.md for ${HERMES_SESSION_ID}. Keep ${HOME}, $HERMES_SKILL_DIR and {baseDir}.";
+    let folder = package(dir, "team/ledger", "", body);
+    let other = package(dir, "team/ledger-old", "", "Unrelated.");
+    fs::write(folder.join("note.md"), body).unwrap();
+    fs::write(other.join("note.md"), "old").unwrap();
+    let e = offline(dir, HERMES);
+    let cancel = CancellationToken::new();
+    let read = e.registry.get("skill_read").unwrap();
+    let activate = e.registry.get("skill_activate").unwrap();
+    let args = json!({"name":"ledger","session_id":"spoofed123"});
+    let text = activate.call(&args, &cancel).await.unwrap().text;
+    assert!(text.contains(&body.replace("${HERMES_SKILL_DIR}", folder.to_str().unwrap())));
+    let file = |path: PathBuf| json!({"skill":"team/ledger","path":path});
+    let absolute = file(folder.join("note.md"));
+    assert!(read
+        .call(&absolute, &cancel)
+        .await
+        .unwrap()
+        .text
+        .contains(body));
+    for path in [other.join("note.md"), folder.join("../ledger-old/note.md")] {
+        assert!(read.call(&file(path), &cancel).await.is_err());
+    }
+    symlink(other.join("note.md"), folder.join("link")).unwrap();
+    assert!(read
+        .call(&file(folder.join("link")), &cancel)
+        .await
+        .is_err());
+    fs::write(folder.join("SKILL.md"), "changed").unwrap();
+    assert!(read.call(&absolute, &cancel).await.is_err());
+    assert!(activate.call(&args, &cancel).await.is_err());
+}
+
+#[tokio::test]
+async fn hermes_templates_use_each_run_session_for_model_manual_and_resumed_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let body = "session=${HERMES_SESSION_ID} folder=${HERMES_SKILL_DIR}";
+    // The directory itself contains a template. Only original body tokens expand.
+    let auto = package(dir, "reports/${HERMES_SESSION_ID}/regular", "", body);
+    let manual = package(dir, "reports/private", "environments: [kanban]", body);
+    let (server, held, release) = common::start_with_response_gate(
+        vec![
+            ok(calls_body(&[(
+                "first",
+                "skill_activate",
+                r#"{"name":"regular"}"#,
+            )])),
+            ok(text_body("second finished")),
+            ok(text_body("first finished")),
+            ok(text_body("resumed")),
+        ],
+        0,
+    )
+    .await;
+    let mut setup = Setup::new(dir, &server.url);
+    setup.extra_toml = HERMES;
+    let (e, _) = setup.engine();
+    let cancel = CancellationToken::new();
+    let (first, second) = tokio::join!(e.run(request(None), cancel.clone()), async {
+        held.await.unwrap();
+        let turn = e
+            .run_with_skill(request(None), "private", cancel.clone())
+            .await;
+        release.send(()).unwrap();
+        turn
+    });
+    let (first, second) = (first.unwrap().session_id, second.unwrap().session_id);
+    assert_ne!(first, second);
+    e.run_with_skill(request(Some(second.clone())), "regular", cancel.clone())
+        .await
+        .unwrap();
+    let unbound = e
+        .registry
+        .get("skill_activate")
+        .unwrap()
+        .call(&json!({"name":"regular"}), &cancel)
+        .await
+        .unwrap()
+        .text;
+    assert!(unbound.contains("session=${HERMES_SESSION_ID}"));
+    assert!(!unbound.contains(&first) && !unbound.contains(&second));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (index, id, folder, absent) in [
+        (1, &second, &manual, &first),
+        (2, &first, &auto, &second),
+        (3, &second, &auto, &first),
+    ] {
+        assert!(requests[index].contains(&format!("session={id} folder={}", folder.display())));
+        assert!(!requests[index].contains(absent));
+    }
+    assert!(!requests[3].contains(manual.to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn hermes_templates_never_expand_other_formats_or_exceed_body_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let body = "${HERMES_SESSION_ID} ${HERMES_SKILL_DIR}";
+    package(dir, "ledger", "", body);
+    let cancel = CancellationToken::new();
+    for settings in [CLAW, "[skills]\nroots=['skills']"] {
+        let e = offline(dir, settings);
+        let tool = e.registry.get("skill_activate").unwrap();
+        let text = tool
+            .call(&json!({"name":"ledger"}), &cancel)
+            .await
+            .unwrap()
+            .text;
+        assert!(text.contains(body));
+    }
+    package(dir, "team/large", "", &"${HERMES_SKILL_DIR}".repeat(8));
+    package(dir, "team/session", "", &"${HERMES_SESSION_ID}".repeat(8));
+    let e = offline(dir, &format!("skills_max_skill_md_bytes=240\n{HERMES}"));
+    let tool = e.registry.get("skill_activate").unwrap();
+    let err = tool
+        .call(&json!({"name":"large"}), &cancel)
+        .await
+        .err()
+        .expect("over limit");
+    assert!(format!("{err:?}").contains("expanded skill"));
+    let server = start(vec![]).await;
+    let mut setup = Setup::new(dir, &server.url);
+    setup.limits = "skills_max_skill_md_bytes=240";
+    setup.extra_toml = HERMES;
+    let (engine, _) = setup.engine();
+    let err = engine
+        .run_with_skill(request(None), "session", cancel)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("expanded skill"), "{err}");
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hermes_manual_activation_never_enables_model_activation_or_later_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let folder = package(
+        dir,
+        "team/private",
+        "environments: [kanban]",
+        "Read ${HERMES_SKILL_DIR}/job.txt for ${HERMES_SESSION_ID}.",
+    );
+    let job = folder.join("job.txt");
+    fs::write(&job, "FIRST-123").unwrap();
+    let read = json!({"skill":"private","path":job}).to_string();
+    let server = start(vec![
+        ok(calls_body(&[
+            ("a", "skill_activate", r#"{"name":"private"}"#),
+            ("b", "skill_read", &read),
+        ])),
+        ok(text_body("done")),
+        ok(calls_body(&[("c", "skill_read", &read)])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir, &server.url);
+    setup.extra_toml = HERMES;
+    let (engine, _) = setup.engine();
+    let cancel = CancellationToken::new();
+    let turn = engine
+        .run_with_skill(request(None), "private", cancel.clone())
+        .await
+        .unwrap();
+    fs::write(&job, "SECOND-234").unwrap();
+    engine
+        .run(request(Some(turn.session_id)), cancel)
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].contains("no such skill") && requests[1].contains("FIRST-123"));
+    assert!(!requests[3].contains("SECOND-234"));
+    assert_eq!(requests[3].matches("no such skill").count(), 2);
+}

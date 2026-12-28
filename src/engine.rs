@@ -1317,7 +1317,20 @@ impl Engine {
             .map(|set| set.for_operator(name))
             .transpose()?
             .flatten();
-        if let Some(set) = &local_skill_access {
+        let mut new_session_id = None;
+        if let Some(set) = self.skills.as_ref().filter(|set| set.has_hermes()) {
+            // Choose a fresh conversation ID before framing this turn and
+            // pass that same ID to run_owned without marking it as a resume.
+            let id = match &req.session_id {
+                Some(id) => id,
+                None => new_session_id.insert(uuid::Uuid::new_v4().to_string()),
+            };
+            tool = crate::skills::SkillActivate::in_session(
+                local_skill_access.as_ref().unwrap_or(set),
+                limits.skills_max_skill_md_bytes,
+                id,
+            );
+        } else if let Some(set) = &local_skill_access {
             tool = Arc::new(crate::skills::SkillActivate {
                 set: set.clone(),
                 max_bytes: limits.skills_max_skill_md_bytes,
@@ -1342,7 +1355,7 @@ impl Engine {
         self.run_owned(
             req,
             cancel,
-            None,
+            new_session_id,
             RunInputs {
                 images: vec![],
                 local_skill: Some(skill),
@@ -2202,6 +2215,14 @@ impl Engine {
         let mut last_active_checkpoint_bytes = None;
         let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
+        if let Some(set) = self.skills.as_ref().filter(|set| set.has_hermes()) {
+            // Manual-only skills gain resource access below, never model activation.
+            registry.register(crate::skills::SkillActivate::in_session(
+                set,
+                limits.skills_max_skill_md_bytes,
+                &session_id,
+            ));
+        }
         if let Some(set) = local_skill_access {
             registry.register(Arc::new(crate::skills::SkillRead {
                 set,

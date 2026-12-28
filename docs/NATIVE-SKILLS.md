@@ -113,6 +113,18 @@ take priority over aliases. The aliases only select admitted packages.
 Dependencies and setup instructions in frontmatter do not install or
 execute anything.
 
+In a verified Hermes `SKILL.md` body, Harness replaces
+`${HERMES_SKILL_DIR}` with the absolute package directory and
+`${HERMES_SESSION_ID}` with the current Harness conversation ID. This works
+for `/skill` and `skill_activate`. Outside a conversation, the session token
+stays literal. Expansion runs once, leaves other variables alone and never
+evaluates shell snippets or reads environment values.
+
+Use `skill_read` with a relative path or the expanded absolute path inside
+the selected package. For example, a skill can point to
+`${HERMES_SKILL_DIR}/references/walkthrough.md`. A read verifies the pinned
+entry and returns the file as stored, without expanding tokens in it.
+
 Use the declarations below to match `environments` (any),
 `requires_apps` (all), and the Hermes `requires_tools`, `requires_toolsets`,
 `fallback_for_tools`, `fallback_for_toolsets` and `session_platforms`
@@ -141,16 +153,21 @@ rules. Hermes accepts 1–64 ASCII letters, digits, underscores and hyphens.
 
 The default limits allow six category levels, 256 entries across the
 categories in each root, 256 entries within a package, 64 skills, an 8 KiB
-visible catalog and 64 KiB per entry or resource. For a larger collection,
-adjust only the limits you need. For example, these settings accommodate
-a larger reviewed library.
+visible catalog and 64 KiB per entry or resource. The entry limit also
+bounds the expanded body. Framed tool output defaults to 32 KiB. Manual
+activation refuses an oversized result before a model request. For larger
+reviewed libraries, allow room for framing beyond the largest entry or
+resource. For example, these limits accommodate a 72 KiB skill and a
+67 KiB reference.
 
 ```toml
 [limits]
 skills_max_root_entries = 1024
 skills_max_skills = 256
 skills_max_catalog_bytes = 65536
-tool_output_max_bytes = 131072
+skills_max_skill_md_bytes = 131072
+skills_max_resource_bytes = 131072
+tool_output_max_bytes = 196608
 ```
 
 Keep active roots separate from the tool workspace and command write

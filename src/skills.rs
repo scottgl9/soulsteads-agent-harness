@@ -958,6 +958,10 @@ impl Skill {
 }
 
 impl SkillSet {
+    pub(crate) fn has_hermes(&self) -> bool {
+        self.skills.iter().any(|s| s.format == SkillFormat::Hermes)
+    }
+
     fn diag(&mut self, path: &Path, code: &'static str, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             path: path.display().to_string(),
@@ -1234,6 +1238,32 @@ pub struct SkillActivate {
     pub max_bytes: usize,
 }
 
+/// Only a run's private registry or its manual preflight can supply the
+/// public conversation ID. Standalone calls have no session to substitute.
+struct SessionActivation {
+    activation: SkillActivate,
+    session_id: String,
+}
+
+#[async_trait]
+impl Tool for SessionActivation {
+    fn name(&self) -> &str {
+        self.activation.name()
+    }
+    fn description(&self) -> &str {
+        self.activation.description()
+    }
+    fn parameters(&self) -> Value {
+        self.activation.parameters()
+    }
+    fn effect(&self) -> Effect {
+        self.activation.effect()
+    }
+    async fn call(&self, args: &Value, _: &CancellationToken) -> Result<ToolOutput, ToolError> {
+        self.activation.activate(args, Some(&self.session_id)).await
+    }
+}
+
 #[async_trait]
 impl Tool for SkillActivate {
     fn name(&self) -> &str {
@@ -1249,6 +1279,30 @@ impl Tool for SkillActivate {
         Effect::ReadOnly
     }
     async fn call(&self, args: &Value, _: &CancellationToken) -> Result<ToolOutput, ToolError> {
+        self.activate(args, None).await
+    }
+}
+
+impl SkillActivate {
+    pub(crate) fn in_session(
+        set: &std::sync::Arc<SkillSet>,
+        max_bytes: usize,
+        session_id: &str,
+    ) -> std::sync::Arc<dyn Tool> {
+        std::sync::Arc::new(SessionActivation {
+            activation: Self {
+                set: set.clone(),
+                max_bytes,
+            },
+            session_id: session_id.to_owned(),
+        })
+    }
+
+    async fn activate(
+        &self,
+        args: &Value,
+        session_id: Option<&str>,
+    ) -> Result<ToolOutput, ToolError> {
         let name = args.get("name").and_then(Value::as_str).unwrap_or("");
         let skill = self.set.for_model(name)?;
         let selected = skill.clone();
@@ -1280,6 +1334,8 @@ impl Tool for SkillActivate {
                 ));
             }
             body = body.replace("{baseDir}", path);
+        } else if skill.format == SkillFormat::Hermes {
+            body = hermes_body(body, &skill.dir, session_id, max)?;
         }
         Ok(ToolOutput {
             text: wrap_untrusted(
@@ -1297,6 +1353,51 @@ impl Tool for SkillActivate {
             ),
         })
     }
+}
+
+/// Expand only literal Hermes template variables in the verified body. A
+/// replacement can itself contain a token, so never scan inserted text.
+fn hermes_body(
+    body: String,
+    directory: &Path,
+    session_id: Option<&str>,
+    max: usize,
+) -> Result<String, ToolError> {
+    if !body.contains("${HERMES_SKILL_DIR}") && !body.contains("${HERMES_SESSION_ID}") {
+        return Ok(body);
+    }
+    let directory = std::path::absolute(directory).map_err(|e| ToolError::Failed(e.to_string()))?;
+    let mut output = String::new();
+    let mut push = |part: &str| {
+        if output.len().saturating_add(part.len()) > max {
+            return Err(ToolError::Failed(
+                "expanded skill exceeds the size limit".into(),
+            ));
+        }
+        output.push_str(part);
+        Ok(())
+    };
+    let mut parts = body.split('$');
+    push(parts.next().unwrap_or_default())?;
+    for part in parts {
+        if let Some(rest) = part.strip_prefix("{HERMES_SKILL_DIR}") {
+            push(
+                directory
+                    .to_str()
+                    .ok_or_else(|| ToolError::Denied("non-UTF-8 skill base".into()))?,
+            )?;
+            push(rest)?;
+        } else if let Some((session, rest)) =
+            session_id.zip(part.strip_prefix("{HERMES_SESSION_ID}"))
+        {
+            push(session)?;
+            push(rest)?;
+        } else {
+            push("$")?;
+            push(part)?;
+        }
+    }
+    Ok(output)
 }
 
 /// Read one bundled file of a skill: read-only, confined to the skill directory
@@ -1365,7 +1466,9 @@ impl Tool for SkillRead {
         "Read a file bundled with an available skill (read-only; scripts are never executed)."
     }
     fn parameters(&self) -> Value {
-        let path = if self
+        let path = if self.set.has_hermes() {
+            "Path relative to the skill directory or an expanded absolute HERMES_SKILL_DIR path for that skill."
+        } else if self
             .set
             .skills
             .iter()
@@ -1390,9 +1493,9 @@ impl Tool for SkillRead {
         let (name, rel) = (get("skill"), get("path"));
         let skill = self.set.for_model(&name)?.clone();
         let max = self.max_bytes;
-        // OpenClaw expands {baseDir} in SKILL.md. Translate that exact
-        // prefix back to a relative resource before the same confined read.
-        let rel2 = if skill.format == SkillFormat::OpenClaw && Path::new(&rel).is_absolute() {
+        // Translate only the selected native package's directory prefix
+        // back to a relative resource before the same confined read.
+        let rel2 = if skill.format != SkillFormat::Portable && Path::new(&rel).is_absolute() {
             let dir =
                 std::path::absolute(&skill.dir).map_err(|e| ToolError::Failed(e.to_string()))?;
             Path::new(&rel)
