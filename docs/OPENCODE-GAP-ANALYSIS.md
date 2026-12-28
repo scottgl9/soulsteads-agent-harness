@@ -4,7 +4,7 @@
 
 The [earlier assessment](OPENCODE-PARITY.md) covered six workflows. It established useful overlap, but it did not exercise OpenCode’s Rust client directly. This investigation adds a build of that client, side-by-side terminal and editor runs, and a source review of the features behind them. It does not certify identical behavior across every provider, editor, operating system or plugin.
 
-**Updated after the initial comparison.** The current Harness source supports project-scoped conversations, terminal search and branching, inline editor selections, reviewed file excerpts, exact edit previews and model profile comparison. It also supports [reviewed local handoffs](session-handoffs.md). Multi-part patch review, selectable editor modes and broader provider support remain open.
+**Updated after the initial comparison.** The current Harness source supports project-scoped conversations, terminal search and branching, inline editor selections, reviewed file excerpts, model profile comparison and [reviewed local handoffs](session-handoffs.md). [Edit review](OPERATIONS.md#review-an-edit-across-existing-files) covers up to eight exact replacements in existing files, including several changes in one file. General patches that add, move or delete files, selectable editor modes and broader provider support remain open.
 
 | Result | Verification |
 | --- | --- |
@@ -21,6 +21,8 @@ We compared OpenCode 2.0.23 and Harness through [the mixed library change](https
 - **Project skills.** Both clients used the same two Git checkouts and `AGENTS.md` files. Each called a receipt skill and returned the correct project-specific code. OpenCode located `.opencode/skills` automatically. Harness used an explicit portable root and [Hermes project](AGENT-CONTEXT.md#find-a-local-conversation). Its separate [mixed library test](../tests/mixed_skills.rs) covers ordered OpenClaw, Hermes and portable roots. A live handoff used the original Hermes meeting skill and the OpenClaw dashboard reference across a restart.
 - **OpenCode transfer.** `session export --sanitize` excluded the test prompt, receipt and original path. The private export included all three. We imported each file into an empty home and another checkout. The private import recalled the code without calling tools even after the source skill was removed from that checkout. With tools disabled, the provider refused an empty `tools` list. Enabling the read tool allowed the request.
 - **Harness transfer.** The [reviewed transfer](../tests/session_handoff.rs) defaults to metadata. With visible chat selected, a warehouse profile read a private ledger and a tool-free dispatch profile recalled the parcel code twice across restarts. The file omitted the ledger comment, grants and source title. A fresh terminal reopened an imported chat through the picker. ACP loaded the text as one untrusted reference and resumed it in another process. Changing the project directory after review required a new confirmation. Harness accepts its own bounded local format. It does not import OpenCode JSON or fetch shared conversations from URLs.
+
+- **Harness edit review.** In the terminal and ACP, qwen38 proposed two replacements in one file. The first inserted a line. Both clients showed the second part moving from line 3 to line 4 before approval. The CLI recovered one original for that file. A separate test with a locked second file reported which file changed and which stayed untouched.
 
 ## Which implementation we compared
 
