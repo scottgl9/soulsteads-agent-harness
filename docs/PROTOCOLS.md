@@ -90,6 +90,12 @@ After loading or resuming, the next prompt uses the same journal context and
 normal identity and unknown-effect checks. Resolve interrupted effects
 through the CLI.
 
+New ACP sessions remember the canonical directory used to create them,
+even if the agent has no workspace tools. Reopen a session in the same
+directory. Recording the directory for listing and reconnection does not
+give the model access to files. Older journals that lack a recorded
+directory stay out of the ACP inventory.
+
 ### Client-supplied MCP (trusted stdio clients only)
 
 Client-supplied `mcpServers` are denied by default on stdio. With

@@ -36,7 +36,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -959,8 +959,11 @@ impl Engine {
 
     pub(crate) fn create_acp_session(
         &self,
+        cwd: &Path,
     ) -> Result<(String, Option<FreshGoalSession>), HarnessError> {
-        let id = self.create_session()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let sha = sha256_hex(self.system_pin_text.as_bytes());
+        self.store.create_acp(&id, &self.identity(&sha), cwd)?;
         let fresh_goal = if self.goal.is_some() {
             let path = self.store.path(&id)?;
             let journal = crate::private::open_read(self.store.home(), &path)?.metadata()?;

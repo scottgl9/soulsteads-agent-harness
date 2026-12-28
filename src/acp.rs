@@ -1039,7 +1039,7 @@ impl Shared {
             .map(|remote| (remote, remote.scope.attachments.lock().unwrap()));
         let created = self
             .engine_for(&ws, &client, Arc::new(NullSink), None, None)
-            .and_then(|e| e.create_acp_session().map_err(|e| map_harness(&e)));
+            .and_then(|e| e.create_acp_session(&ws).map_err(|e| map_harness(&e)));
         let mut sessions = self.sessions.lock().unwrap();
         sessions.remove(&placeholder);
         let (id, fresh_goal) = created?;
@@ -1133,7 +1133,7 @@ impl Shared {
             if !state.grants_recorded || state.torn_tail.is_some() {
                 continue;
             }
-            let Some(recorded) = state.grants_workspace.as_deref() else {
+            let Some(recorded) = state.acp_workspace() else {
                 continue; // No recorded cwd: never invent one from the config.
             };
             let Ok(cwd) = permitted_workspace(&self.loaded, Path::new(recorded)) else {
@@ -1322,6 +1322,9 @@ impl Shared {
             return Err(invalid_params("session has a journal writer in flight"));
         }
         let state = engine.store.inspect(sid).map_err(|e| map_harness(&e))?;
+        state
+            .check_acp_cwd(&session.workspace)
+            .map_err(|e| map_harness(&e))?;
         // Both methods require the recorded grant, including client MCP pins.
         if !state.grants_recorded
             || state.grants_workspace != engine.grants.workspace

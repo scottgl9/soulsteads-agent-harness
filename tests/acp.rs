@@ -891,6 +891,103 @@ async fn unknown_and_other_agents_sessions_are_not_reachable() {
 }
 
 #[tokio::test]
+async fn tool_free_acp_session_remembers_its_project_without_granting_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("Initial reply")),
+        ok(text_body("Reopened")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    let cwd = setup.workspace().canonicalize().unwrap();
+    let nested = cwd.join("other-project");
+    std::fs::create_dir(&nested).unwrap();
+    let alias = dir.path().join("project-alias");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    // A CLI journal without a recorded directory must stay out of the list.
+    let legacy = setup.engine().0.create_session().unwrap();
+
+    let saved = Mutex::new(None);
+    let recorder = Rec::new(Perm::Allow);
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            init(&client).await;
+            let id = new_session(&client, &alias).await?;
+            prompt(&client, &id, text("Retain this conversation")).await?;
+            *saved.lock().unwrap() = Some(id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let id = saved.into_inner().unwrap().unwrap();
+
+    for resume in [false, true] {
+        let reader = Rec::new(Perm::Allow);
+        client!(reader)
+            .connect_with(transport(&setup), async |client| {
+                init(&client).await;
+                let list = client
+                    .send_request(s::ListSessionsRequest::new().cwd(cwd.clone()))
+                    .block_task()
+                    .await?;
+                assert_eq!(list.sessions.len(), 1);
+                assert_eq!(list.sessions[0].session_id.0.as_ref(), id);
+                assert_eq!(list.sessions[0].cwd, cwd);
+                let other = client
+                    .send_request(s::ListSessionsRequest::new().cwd(nested.clone()))
+                    .block_task()
+                    .await?;
+                assert!(other.sessions.is_empty());
+                let wrong = if resume {
+                    client
+                        .send_request(s::ResumeSessionRequest::new(id.clone(), nested.clone()))
+                        .block_task()
+                        .await
+                        .unwrap_err()
+                } else {
+                    client
+                        .send_request(s::LoadSessionRequest::new(id.clone(), nested.clone()))
+                        .block_task()
+                        .await
+                        .unwrap_err()
+                };
+                assert_eq!(code(&wrong), -32002);
+                assert!(reader.for_session(&id).is_empty());
+                if resume {
+                    client
+                        .send_request(s::ResumeSessionRequest::new(id.clone(), cwd.clone()))
+                        .block_task()
+                        .await?;
+                    assert!(reader.for_session(&id).is_empty());
+                    prompt(&client, &id, text("What did I ask?")).await?;
+                } else {
+                    client
+                        .send_request(s::LoadSessionRequest::new(id.clone(), cwd.clone()))
+                        .block_task()
+                        .await?;
+                    assert!(!reader.for_session(&id).is_empty());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let header = &journal(&setup, &id)[0];
+    assert_eq!(header["acp_cwd"], json!(cwd));
+    assert!(header["workspace"].is_null());
+    assert_eq!(header["tools"], json!([]));
+    assert!(journal(&setup, &legacy)[0].get("acp_cwd").is_none());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        let request: Value = serde_json::from_str(request).unwrap();
+        request["tools"].as_array().is_none_or(Vec::is_empty)
+    }));
+    assert!(requests[1].contains("Retain this conversation"));
+}
+
+#[tokio::test]
 async fn load_session_replays_history_and_continues_with_context() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
