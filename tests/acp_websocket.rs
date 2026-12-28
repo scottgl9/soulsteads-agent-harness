@@ -1231,3 +1231,46 @@ async fn disconnect_reaps_owned_mcp_group_while_listener_keeps_serving() {
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     service.stop().await;
 }
+
+#[tokio::test]
+async fn local_skill_picker_never_exposes_or_accepts_selections_over_websocket() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let root = dir.path().canonicalize().unwrap();
+    let package = root.join("skills/dispatch");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("SKILL.md"),
+        "---\nname: dispatch\ndescription: Receipt\ndisable-model-invocation: true\n---\nPrivate\n",
+    )
+    .unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
+    setup.extra_toml =
+        "[acp]\nlocal_skill_picker=true\n[skills]\nroots=[{path='skills',format='openclaw'}]\n";
+    let service = Service::start(&setup, None).await;
+    let mut peer = service.peer().await;
+    peer.call(
+        1,
+        "initialize",
+        json!({"protocolVersion":1, "clientCapabilities":{"session":{"configOptions":{}}}}),
+    )
+    .await;
+    let session = peer
+        .call(
+            2,
+            "session/new",
+            json!({"cwd":setup.workspace(),"mcpServers":[]}),
+        )
+        .await;
+    assert_eq!(
+        session["result"]["configOptions"].as_array().unwrap().len(),
+        1
+    );
+    assert!(!session.to_string().contains("dispatch"));
+    let refused = peer.call(3, "session/set_config_option",json!({
+        "sessionId":session["result"]["sessionId"],"configId":"local-skill-once","value":"none"
+    })).await;
+    assert_eq!(refused["error"]["code"], -32602);
+    drop(peer);
+    service.stop().await;
+}

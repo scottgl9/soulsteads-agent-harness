@@ -4116,3 +4116,6 @@ async fn model_window_checkpoints_acp_and_reopens_with_verified_context_without_
         1
     );
 }
+
+#[path = "acp/skill_picker.rs"]
+mod skill_picker;

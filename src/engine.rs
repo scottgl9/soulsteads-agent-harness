@@ -1287,15 +1287,8 @@ impl Engine {
         .await
     }
 
-    /// Run one operator-selected turn with a configured local skill. Use the
-    /// normal activation reader and the effective read-only approval policy.
-    /// Refuse before any model call if the skill cannot be loaded.
-    pub async fn run_with_skill(
-        &self,
-        mut req: RunRequest,
-        name: &str,
-        cancel: CancellationToken,
-    ) -> Result<RunOutcome, HarnessError> {
+    /// A picker must apply the same policy as manual activation.
+    pub(crate) fn manual_skill_tool(&self) -> Result<Arc<dyn Tool>, HarnessError> {
         const ACTIVATE: &str = "skill_activate";
         self.policy
             .authorize_tool(ACTIVATE)
@@ -1306,10 +1299,21 @@ impl Engine {
                     .into(),
             ));
         }
-        let mut tool = self
-            .registry
+        self.registry
             .get(ACTIVATE)
-            .ok_or_else(|| HarnessError::Config("skill_activate is unavailable".into()))?;
+            .ok_or_else(|| HarnessError::Config("skill_activate is unavailable".into()))
+    }
+
+    /// Run one operator-selected turn with a configured local skill. Use the
+    /// normal activation reader and the effective read-only approval policy.
+    /// Refuse before any model call if the skill cannot be loaded.
+    pub async fn run_with_skill(
+        &self,
+        mut req: RunRequest,
+        name: &str,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut tool = self.manual_skill_tool()?;
         let args = serde_json::json!({"name": name});
         let limits = &self.policy.limits;
         let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);

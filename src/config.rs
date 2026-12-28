@@ -799,6 +799,9 @@ pub struct AcpConfig {
     /// Additional model IDs the ACP client may select on the configured provider.
     #[serde(default)]
     pub model_choices: Vec<String>,
+    /// Trust a local stdio editor to choose a user-invocable skill for one prompt.
+    #[serde(default)]
+    pub local_skill_picker: bool,
     /// Whether an ACP client may supply MCP servers on `session/new` /
     /// `session/load`. Default `deny`: ACP v1 says agents MUST support stdio MCP
     /// servers, but accepting them lets the client make this process run

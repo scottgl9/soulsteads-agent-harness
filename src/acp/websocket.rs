@@ -439,7 +439,7 @@ async fn serve_socket(socket: WebSocket, listener: Arc<Listener>, id: Uuid) {
         listener.loaded.clone(),
         listener.home.clone(),
         agent_client_protocol::Lines::new(Box::pin(send), Box::pin(recv)),
-        Some(attachment),
+        super::Surface::WebSocket(attachment),
     );
     let (_wire, _agent) = tokio::join!(driver, agent);
 }

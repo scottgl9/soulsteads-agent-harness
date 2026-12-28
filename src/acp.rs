@@ -33,6 +33,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+mod skill_picker;
 mod steering;
 mod websocket;
 
@@ -116,6 +117,7 @@ struct Session {
     workspace: PathBuf,
     /// Optional selection for this ACP attachment; not stored in the journal.
     model: Mutex<Option<String>>,
+    picker: OnceLock<skill_picker::Picker>,
     /// MCP servers the ACP client supplied for this session (stdio only), when
     /// the operator enabled `acp.client_mcp_servers`. Every tool asks.
     client_mcp: Vec<McpServerConfig>,
@@ -134,6 +136,7 @@ impl Session {
         Arc::new(Self {
             workspace,
             model: Mutex::new(None),
+            picker: OnceLock::new(),
             client_mcp,
             active: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -159,6 +162,7 @@ struct ActiveTurn {
 
 enum PromptInput {
     Task(String, Vec<crate::image::ImageRef>),
+    LocalSkill { task: String, name: String },
     Retry,
 }
 
@@ -167,6 +171,7 @@ struct Shared {
     home: PathBuf,
     initialized: AtomicBool,
     goal_status: OnceLock<bool>,
+    stdio_config_options: OnceLock<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pending_load: Mutex<Option<String>>,
     runs: Mutex<tokio::task::JoinSet<()>>,
@@ -1152,9 +1157,10 @@ impl Shared {
         Some(vec![option])
     }
 
-    fn set_model_option(
+    fn set_config_option(
         &self,
         req: &s::SetSessionConfigOptionRequest,
+        cx: &Conn,
     ) -> Result<s::SetSessionConfigOptionResponse, acp::Error> {
         self.require_init()?;
         if self.pending_load.lock().unwrap().as_deref() == Some(req.session_id.0.as_ref()) {
@@ -1167,30 +1173,43 @@ impl Shared {
             .get(req.session_id.0.as_ref())
             .cloned()
             .ok_or_else(|| invalid_params("Unknown ACP session"))?;
-        if req.config_id.0.as_ref() != "model" {
-            return Err(invalid_params("Unknown ACP configuration option"));
-        }
-        let s::SessionConfigOptionValue::ValueId { value: model } = &req.value else {
-            return Err(invalid_params("The ACP model option requires a model ID"));
-        };
-        let model: &str = model.0.as_ref();
-        let choices = self.model_choices();
-        if !choices.contains(&model) {
-            return Err(invalid_params("Model is not enabled for this ACP agent"));
-        }
-        // Serialize model selection with prompt admission. No switch can land
-        // between turn admission and taking the turn's model snapshot.
+        // No switch can land between prompt admission and the turn snapshot.
         let active = session.active.lock().unwrap();
         if session.closing.load(Ordering::Acquire) {
             return Err(invalid_params("session is closing"));
         }
         if active.is_some() {
-            return Err(invalid_params("Cannot change model during an active turn"));
+            return Err(invalid_params(
+                "Cannot change options during an active turn",
+            ));
         }
-        *session.model.lock().unwrap() =
-            (choices.first() != Some(&model)).then(|| model.to_owned());
+        match req.config_id.0.as_ref() {
+            "model" => {
+                let Some(model) = req.value.as_value_id() else {
+                    return Err(invalid_params("The ACP model option requires a model ID"));
+                };
+                let model: &str = model.0.as_ref();
+                let choices = self.model_choices();
+                if !choices.contains(&model) {
+                    return Err(invalid_params("Model is not enabled for this ACP agent"));
+                }
+                *session.model.lock().unwrap() =
+                    (choices.first() != Some(&model)).then(|| model.to_owned());
+            }
+            skill_picker::ID => {
+                let picker = session
+                    .picker
+                    .get()
+                    .ok_or_else(|| invalid_params("Unknown ACP configuration option"))?;
+                if let Err(error) = picker.select(&req.value) {
+                    self.take_skill(&session, &req.session_id.0, cx)?;
+                    return Err(error);
+                }
+            }
+            _ => return Err(invalid_params("Unknown ACP configuration option")),
+        }
         Ok(s::SetSessionConfigOptionResponse::new(
-            self.model_options(Some(model)).unwrap_or_default(),
+            self.session_options(&session).unwrap_or_default(),
         ))
     }
 
@@ -1214,16 +1233,23 @@ impl Shared {
             .map(|remote| (remote, remote.scope.attachments.lock().unwrap()));
         let created = self
             .engine_for(&ws, &client, Arc::new(NullSink), None, None)
-            .and_then(|e| e.create_acp_session(&ws).map_err(|e| map_harness(&e)));
+            .and_then(|engine| {
+                let (id, goal) = engine
+                    .create_acp_session(&ws)
+                    .map_err(|e| map_harness(&e))?;
+                let session = Session::new(ws, client, goal);
+                self.attach_picker(&session, &engine);
+                Ok((id, session))
+            });
         let mut sessions = self.sessions.lock().unwrap();
         sessions.remove(&placeholder);
-        let (id, fresh_goal) = created?;
+        let (id, session) = created?;
         if let Some((remote, attachments)) = &mut attachments {
             attachments.insert(id.clone(), remote.id);
         }
-        sessions.insert(id.clone(), Session::new(ws, client, fresh_goal));
-        let mut response = s::NewSessionResponse::new(id);
-        response.config_options = self.model_options(None);
+        let mut response = s::NewSessionResponse::new(id.clone());
+        response.config_options = self.session_options(&session);
+        sessions.insert(id, session);
         Ok(response)
     }
 
@@ -1401,8 +1427,9 @@ impl Shared {
         if let Some((remote, owners)) = &mut attachments {
             owners.insert(id.clone(), remote.id);
         }
-        let response = s::ForkSessionResponse::new(id.clone())
-            .config_options(self.model_options(child.model.lock().unwrap().as_deref()));
+        self.attach_picker(&child, &engine);
+        let response =
+            s::ForkSessionResponse::new(id.clone()).config_options(self.session_options(&child));
         sessions.insert(id, child);
         Ok(response)
     }
@@ -1448,7 +1475,7 @@ impl Shared {
         mcp: &[s::McpServer],
         system_prompt: bool,
         replay: Option<&Conn>,
-    ) -> Result<(), acp::Error> {
+    ) -> Result<Arc<Session>, acp::Error> {
         self.require_init()?;
         let (workspace, client_mcp) =
             self.check_session_params(cwd, additional, mcp, system_prompt)?;
@@ -1491,12 +1518,12 @@ impl Shared {
                 self.sessions
                     .lock()
                     .unwrap()
-                    .insert(sid.to_string(), session);
+                    .insert(sid.to_string(), session.clone());
             }
             Err(_) if reserved => self.release(sid),
             Err(_) => {}
         }
-        r
+        r.map(|()| session)
     }
 
     fn reserve_remote_load(
@@ -1606,6 +1633,7 @@ impl Shared {
         engine
             .check_history_images(sid, &state.messages)
             .map_err(|e| map_harness(&e))?;
+        self.attach_picker(session, &engine);
         if replay {
             let records = engine.store.records(sid).map_err(|e| map_harness(&e))?;
             let dangling: Vec<String> = state
@@ -1642,28 +1670,24 @@ impl Shared {
         Ok(())
     }
 
-    /// Admit a prompt turn: validate, mark the session busy, return its cancel token.
-    fn begin_prompt(&self, req: &s::PromptRequest) -> Result<PromptTurn, acp::Error> {
-        self.require_init()?;
-        let sid = req.session_id.0.to_string();
-        if self.pending_load.lock().unwrap().as_deref() == Some(&sid) {
-            return Err(invalid_params("session history is still loading"));
+    fn prompt_input(
+        &self,
+        req: &s::PromptRequest,
+        selected: Option<String>,
+    ) -> Result<PromptInput, acp::Error> {
+        if let Some(name) = selected {
+            if !matches!(req.prompt.as_slice(), [s::ContentBlock::Text(t)]
+                if !t.text.trim().is_empty() && t.text.split_whitespace().next() != Some("/retry"))
+            {
+                return Err(invalid_params(
+                    "Local skill selection cleared. Send one non-empty text block without /retry",
+                ));
+            }
+            let (task, _) = prompt_content(&req.prompt, None)?;
+            return Ok(PromptInput::LocalSkill { task, name });
         }
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(&sid)
-            .cloned()
-            .ok_or_else(|| {
-                rpc(
-                    not_found(),
-                    "unknown session (use session/new, session/load or session/resume on this connection)",
-                    json!({"sessionId": sid}),
-                )
-            })?;
         let vision = self.loaded.config.provider.vision.unwrap_or(false);
-        let input = match req.prompt.as_slice() {
+        Ok(match req.prompt.as_slice() {
             [s::ContentBlock::Text(text)] if text.text == "/retry" => {
                 if self
                     .loaded
@@ -1697,7 +1721,29 @@ impl Shared {
                     prompt_content(&req.prompt, vision.then_some(&self.loaded.config.limits))?;
                 PromptInput::Task(task, images)
             }
-        };
+        })
+    }
+
+    /// Admit a prompt turn: validate, mark the session busy, return its cancel token.
+    fn begin_prompt(&self, req: &s::PromptRequest, cx: &Conn) -> Result<PromptTurn, acp::Error> {
+        self.require_init()?;
+        let sid = req.session_id.0.to_string();
+        if self.pending_load.lock().unwrap().as_deref() == Some(&sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .cloned()
+            .ok_or_else(|| {
+                rpc(
+                    not_found(),
+                    "unknown session (use session/new, session/load or session/resume on this connection)",
+                    json!({"sessionId": sid}),
+                )
+            })?;
         let cancel = self
             .remote
             .as_ref()
@@ -1705,6 +1751,7 @@ impl Shared {
                 remote.wire.cancel.child_token()
             });
         let acp_cancellation;
+        let input;
         {
             let mut active = session.active.lock().unwrap();
             if session.closing.load(Ordering::Acquire) {
@@ -1720,6 +1767,8 @@ impl Shared {
             if cancel.is_cancelled() {
                 return Err(invalid_params("ACP WebSocket connection is closing"));
             }
+            let selected = self.take_skill(&session, &sid, cx)?;
+            input = self.prompt_input(req, selected)?;
             acp_cancellation = self.remote.as_ref().map(|remote| AcpCancellation {
                 disconnected: remote.wire.cancel.clone(),
                 explicit: remote.wire.start_turn(&sid),
@@ -1815,16 +1864,38 @@ impl Shared {
                     crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
                         .map_err(|e| map_harness(&e))?;
             }
+            let request = |task| RunRequest {
+                task,
+                session_id: Some(sid.clone()),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            };
             let out = match input {
+                PromptInput::LocalSkill { task, name } => {
+                    // Detect a catalog change even if another process has since
+                    // accepted new grants on the journal. run_with_skill also
+                    // enforces the current policy, reader digest and resume pins.
+                    if !session
+                        .picker
+                        .get()
+                        .is_some_and(|picker| picker.matches(&engine))
+                    {
+                        let message = "Local skills or grants changed. Selection cleared. Restore the original files or start a new session and select again.";
+                        return Err(rpc(
+                            acp::Error::invalid_request(),
+                            message,
+                            json!({"code": "grants_changed", "detail": message}),
+                        ));
+                    }
+                    engine
+                        .run_with_skill(request(task), &name, cancel)
+                        .await
+                        .map_err(|e| map_harness(&e))
+                }
                 PromptInput::Task(task, images) => engine
                     .run_with_acp_images(
-                        RunRequest {
-                            task,
-                            session_id: Some(sid),
-                            ack_interrupted: vec![],
-                            allow_instruction_change: false,
-                            allow_grants_change: false,
-                        },
+                        request(task),
                         images,
                         cancel,
                         session.fresh_goal.clone(),
@@ -1876,15 +1947,20 @@ impl Shared {
         result
     }
 
-    fn cancel(&self, sid: &str) {
+    fn cancel(&self, sid: &str, cx: &Conn) -> Result<(), acp::Error> {
         if let Some(remote) = &self.remote {
             remote.wire.cancel_explicitly(sid);
         }
-        if let Some(s) = self.sessions.lock().unwrap().get(sid) {
-            if let Some(t) = s.active.lock().unwrap().as_ref() {
-                t.cancel.cancel();
+        let session = self.sessions.lock().unwrap().get(sid).cloned();
+        if let Some(session) = session {
+            let active = session.active.lock().unwrap();
+            if let Some(turn) = active.as_ref() {
+                turn.cancel.cancel();
+            } else {
+                self.take_skill(&session, sid, cx)?;
             }
         }
+        Ok(())
     }
 
     fn cancel_all(&self) {
@@ -2028,29 +2104,47 @@ pub async fn serve_stdio(loaded: Loaded, home: PathBuf) -> Result<(), HarnessErr
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let incoming = bounded_lines(stdin, MAX_FRAME_BYTES);
     let outgoing = line_sink(tokio::io::stdout());
-    serve(loaded, home, acp::Lines::new(outgoing, Box::pin(incoming))).await
+    serve_connection(
+        Arc::new(loaded),
+        home,
+        acp::Lines::new(outgoing, Box::pin(incoming)),
+        Surface::Stdio,
+    )
+    .await
 }
 
-/// Serve the local ACP surface on any SDK transport.
+/// Serve ACP on any SDK transport. The local skill picker requires stdio.
 pub async fn serve(
     loaded: Loaded,
     home: PathBuf,
     transport: impl acp::ConnectTo<Agent>,
 ) -> Result<(), HarnessError> {
-    serve_connection(Arc::new(loaded), home, transport, None).await
+    serve_connection(Arc::new(loaded), home, transport, Surface::Custom).await
+}
+
+enum Surface {
+    Stdio,
+    Custom,
+    WebSocket(RemoteAttachment),
 }
 
 async fn serve_connection(
     loaded: Arc<Loaded>,
     home: PathBuf,
     transport: impl acp::ConnectTo<Agent>,
-    remote: Option<RemoteAttachment>,
+    surface: Surface,
 ) -> Result<(), HarnessError> {
+    let stdio = matches!(surface, Surface::Stdio);
+    let remote = match surface {
+        Surface::WebSocket(attachment) => Some(attachment),
+        _ => None,
+    };
     let shared = Arc::new(Shared {
         loaded,
         home,
         initialized: AtomicBool::new(false),
         goal_status: OnceLock::new(),
+        stdio_config_options: OnceLock::new(),
         sessions: Mutex::new(HashMap::new()),
         pending_load: Mutex::new(None),
         runs: Mutex::new(tokio::task::JoinSet::new()),
@@ -2069,21 +2163,31 @@ async fn serve_connection(
         shared.clone(),
         shared.clone(),
     );
-    let model_control = shared.clone();
+    let config_control = shared.clone();
     let close_control = shared.clone();
     let fork_control = shared.clone();
     let title_control = shared.clone();
     let result = Agent
         .v1()
         .on_receive_request(
-            async move |req: s::SetSessionConfigOptionRequest, responder, _cx| {
-                responder.respond_with_result(model_control.set_model_option(&req))
+            async move |req: s::SetSessionConfigOptionRequest, responder, cx| {
+                responder.respond_with_result(config_control.set_config_option(&req, &cx))
             },
             acp::on_receive_request!(),
         )
         .name("soulsteads-harness")
         .on_receive_request(
             async move |req: s::InitializeRequest, responder, _cx| {
+                s1.stdio_config_options.get_or_init(|| {
+                    stdio
+                        && req.protocol_version == ProtocolVersion::V1
+                        && req
+                            .client_capabilities
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.config_options.as_ref())
+                            .is_some()
+                });
                 let requested = req.protocol_version == ProtocolVersion::V1
                     && req
                         .client_capabilities
@@ -2201,9 +2305,9 @@ async fn serve_connection(
                     req.system_prompt.is_some(),
                     Some(&cx),
                 ) {
-                    Ok(()) => {
+                    Ok(session) => {
                         let mut response = s::LoadSessionResponse::new();
-                        response.config_options = s4.model_options(None);
+                        response.config_options = s4.session_options(&session);
                         responder.respond(response)?;
                         s4.advertise_retry(&cx, req.session_id)
                     }
@@ -2221,9 +2325,9 @@ async fn serve_connection(
                 req.system_prompt.is_some(),
                 None,
             ) {
-                Ok(()) => {
+                Ok(session) => {
                     let mut response = s::ResumeSessionResponse::new();
-                    response.config_options = s8.model_options(None);
+                    response.config_options = s8.session_options(&session);
                     responder.respond(response)?;
                     s8.advertise_retry(&cx, req.session_id)
                 }
@@ -2250,7 +2354,7 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: PromptRequest, responder, cx| match s5.begin_prompt(&req.0) {
+            async move |req: PromptRequest, responder, cx| match s5.begin_prompt(&req.0, &cx) {
                 Err(e) => responder.respond_with_error(e),
                 Ok(turn) => {
                     let sh = s5.clone();
@@ -2288,10 +2392,7 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_notification(
-            async move |n: s::CancelNotification, _cx| {
-                s6.cancel(&n.session_id.0);
-                Ok(())
-            },
+            async move |n: s::CancelNotification, cx| s6.cancel(&n.session_id.0, &cx),
             acp::on_receive_notification!(),
         )
         .connect_to(transport)

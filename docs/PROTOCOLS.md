@@ -84,6 +84,39 @@ The default transport is ACP v1 stdio. Standard output carries protocol frames.
 [A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
 also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 
+### Choose a local skill for one prompt
+
+The [editor picker](EDITORS.md#choose-a-skill-for-one-prompt) is off by
+default. Enable `[acp] local_skill_picker = true` only for a trusted local
+stdio client. This gives the client the operator's ability to choose a
+manual skill. It may see eligible names hidden from model discovery.
+
+- The first ACP v1 `initialize` must include
+  `"clientCapabilities": {"session": {"configOptions": {}}}`.
+  Harness uses this field as an explicit signal for this optional picker.
+  Model selection works independently.
+- The picker requires effective `allow` for `skill_activate` and at least
+  one admitted, user-invocable local package. It lists up to 512 such
+  names in discovery order. It is unavailable for goal configurations,
+  WebSocket connections and custom SDK transports.
+- Use `session/set_config_option` with the session ID, `configId`
+  `local-skill-once` and an opaque `value` from the advertised select.
+  Send `none` or an empty string to clear it. A rejected skill ID clears a
+  pending choice. A running turn rejects changes. Switching models
+  preserves the choice. Sending slash text never selects a skill.
+- The next `session/prompt` must contain one nonempty text block. Attachments,
+  multiple blocks and `/retry` are refused. On receiving a decoded prompt
+  for an idle session, Harness consumes the choice and sends a
+  `config_option_update` reset before validation and inference. A failed or
+  cancelled turn consumes it too. Use `session/cancel` to disarm an idle
+  session. Frames rejected before dispatch cannot change the selection.
+- The choice and its IDs belong to the current attachment. Forked, loaded
+  and resumed sessions start clear with new IDs. A changed skill catalog
+  or grant prevents the selected turn from reaching the provider. Restore
+  the original files or review the change and start a new session.
+  [Skill content](NATIVE-SKILLS.md) is untrusted. The model can still repeat
+  it in a saved reply or request an eligible tool through normal policy.
+
 ### Send selected text from an editor
 
 Harness advertises `promptCapabilities.embeddedContext`. For a selection
@@ -787,8 +820,9 @@ Hermes annotations
 `version`, `author`, `platforms`, `tags`, `related_skills`, and `requires_toolsets`.
 These annotations are inert in portable mode.
 The harness offers a bounded catalog and read-only activation and resource
-tools. Select one eligible local skill for a turn with `run --skill NAME TASK`
-or `/skill NAME TASK` in chat. Both require effective `allow` for `skill_activate`.
+tools. Select one eligible local skill for a turn with `run --skill NAME TASK`,
+`/skill NAME TASK` in chat or the [local ACP picker](#choose-a-local-skill-for-one-prompt).
+All require effective `allow` for `skill_activate`.
 Use `[skills] approval = "deny"` to disable skills or `"ask"` to require
 approval. Invalid or changed packages cannot be used silently. Roots must be
 outside the writable workspace. Skill content is untrusted context.

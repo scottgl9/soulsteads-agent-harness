@@ -55,7 +55,7 @@ require("codecompanion").setup({
           env = {},
           parameters = {
             protocolVersion = 1,
-            clientCapabilities = {},
+            clientCapabilities = { session = { configOptions = vim.empty_dict() } },
             clientInfo = { name = "CodeCompanion.nvim", version = "20.2.0" },
           },
           handlers = {
@@ -94,6 +94,30 @@ chat adapter.
 Enter a read-only prompt and press Enter in normal mode to submit it. Later
 messages in that chat continue the same session. Tool calls and results appear
 in the chat. Quit the editor when finished to close its agent connection.
+
+### Choose a skill for one prompt
+
+Only enable this in an agent config used by a **trusted local editor**.
+Any client that launches that config over stdio can request manual skills,
+including OpenClaw packages hidden from the model. First configure the
+[local skill roots](NATIVE-SKILLS.md). Add the following switch to the
+agent config, reusing the existing `[acp]` table if present.
+
+```toml
+[acp]
+local_skill_picker = true
+```
+
+Use the `clientCapabilities` line in the snippet above and reopen the chat.
+In insert mode, type `/acp`, complete `/acp_session_options` and accept it.
+Choose **Skill for next prompt**, select a skill and send one plain text
+message. For example, select `meeting-action-items` and ask the agent to
+read the meeting notes and list owners. Select **No skill** to clear the
+choice before submitting. Dismissing the menu leaves the current choice in place.
+
+After submission, opening the picker again should show **No skill**.
+Typing `/skill` in ACP sends ordinary text. If the picker is absent, check
+the [eligibility rules](PROTOCOLS.md#choose-a-local-skill-for-one-prompt).
 
 ### If the chat doesn't start
 

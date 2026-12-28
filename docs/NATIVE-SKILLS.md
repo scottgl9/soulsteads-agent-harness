@@ -88,7 +88,8 @@ meeting notes. Use `-` as the task to read instructions from stdin. Add
 `--session SESSION_ID` to continue a conversation. In chat, use
 `/skill meeting-action-items Read meeting.md and list the decisions.`
 
-Both forms supply the selected instructions to the model for one turn.
+In a trusted local editor, use the [opt-in ACP picker](EDITORS.md#choose-a-skill-for-one-prompt).
+Each method supplies the selected instructions to the model for one turn.
 The journal keeps the task without the added instructions. Model answers
 and tool results can still contain skill text. The model can also choose
 from the visible catalog with `skill_activate` and request individual
