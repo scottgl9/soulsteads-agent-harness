@@ -345,3 +345,194 @@ async fn identical_entry_bytes_still_pin_the_native_path_and_format() {
     assert!(err.to_string().contains("approval allow"));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
+
+fn run_command(agent: &Setup<'_>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+    command
+        .env_clear()
+        .env("HOME", agent.dir)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg("--config")
+        .arg(agent.config_path())
+        .arg("--home")
+        .arg(agent.home())
+        .arg("run");
+    command
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_skill_selects_one_manual_package_per_turn_and_checks_resume_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    package(
+        d,
+        "claw/dispatch",
+        "dispatch",
+        "disable-model-invocation: true",
+        "Dispatch worksheet.",
+    );
+    package(
+        d,
+        "hermes/ops/review",
+        "ledger",
+        "environments: [kanban]",
+        "Ledger session=${HERMES_SESSION_ID}.",
+    );
+    package(d, "portable/summary", "summary", "", "Facts");
+    let server = start(vec![
+        ok(text_body("Started.")),
+        ok(text_body("Ready.")),
+        ok(text_body("Done.")),
+    ])
+    .await;
+    let mut agent = setup(d, MIXED);
+    agent.url = &server.url;
+    let input = d.join("task.txt");
+    fs::write(&input, "Review orders.\nKeep totals.").unwrap();
+    let first = run_command(&agent)
+        .args(["--skill", "ops/review", "-"])
+        .stdin(fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let event: Value = serde_json::from_str(
+        std::str::from_utf8(&first.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let sid = event["session_id"].as_str().unwrap();
+    let resumed = |name: &str| {
+        run_command(&agent)
+            .args([
+                "--session",
+                sid,
+                "--skill",
+                name,
+                "--format",
+                "text",
+                "Check totals.",
+            ])
+            .output()
+            .unwrap()
+    };
+    let second = resumed("dispatch");
+    assert!(second.status.success(), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stdout).contains("Ready."));
+    let third = resumed("ledger");
+    assert!(third.status.success(), "{third:?}");
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let ledger = format!("Ledger session={sid}.");
+        assert!(requests[0].contains(r"Review orders.\nKeep totals."));
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.contains(&ledger), i != 1);
+            assert_eq!(request.contains("Dispatch worksheet."), i == 1);
+            assert!(request.contains("<skill_content "));
+        }
+    }
+    let journal = agent.session_path(sid);
+    let original = fs::read_to_string(&journal).unwrap();
+    assert!(!original.contains("Ledger session=") && !original.contains("Dispatch worksheet."));
+    package(
+        d,
+        "hermes/ops/review",
+        "ledger",
+        "environments: [kanban]",
+        "New ledger.",
+    );
+    let stale = resumed("ledger");
+    assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("grants_changed"),
+        "{stale:?}"
+    );
+    assert_eq!(fs::read_to_string(journal).unwrap(), original);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_skill_rejects_unavailable_ambiguous_and_unapproved_selections_before_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    package(
+        d,
+        "claw/automatic",
+        "automatic",
+        "user-invocable: false",
+        "Model only.",
+    );
+    package(d, "hermes/ops/review", "orders", "", "Review orders.");
+    package(d, "hermes/team/review", "people", "", "Review people.");
+    package(d, "portable/summary", "summary", "", "Facts");
+    let server = start(vec![]).await;
+    let mut agent = setup(d, MIXED);
+    agent.url = &server.url;
+    for (name, task, reason) in [
+        ("missing", "Task", "no such skill"),
+        ("review", "Task", "no such skill"),
+        ("automatic", "Task", "unavailable for manual invocation"),
+        ("orders", "  ", "nonempty task"),
+        ("   ", "Task", "skill name"),
+    ] {
+        let out = run_command(&agent)
+            .args(["--skill", name, task])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["code"], "config_invalid");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let ask = format!("{MIXED}approval='ask'");
+    agent.extra_toml = &ask;
+    let out = run_command(&agent)
+        .args(["--skill", "summary", "--approve-ask", "Task"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("approval allow"),
+        "{out:?}"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(!agent.home().join("agents").exists());
+}
+
+#[test]
+fn run_skill_rejects_incompatible_modes_before_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = setup(tmp.path(), MIXED);
+    for args in [
+        &["--skill", "other", "Task"][..],
+        &["--image", "x", "Task"],
+        &["--allow-grants-change", "Task"],
+        &[
+            "--remote-skill-origin",
+            "remote",
+            "--remote-skill-uri",
+            "skill://other/SKILL.md",
+            "Task",
+        ],
+        &["--recover-once", "Task"],
+        &["--session", "s", "--wait-for-review", ""],
+        &["--session", "s", "--resume-goal"],
+    ] {
+        let out = run_command(&agent)
+            .args(["--skill", "manual"])
+            .args(args)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            error.contains("--skill")
+                && (error.contains("cannot be used") || error.contains("multiple times")),
+            "{out:?}"
+        );
+    }
+    assert!(!agent.home().exists());
+}

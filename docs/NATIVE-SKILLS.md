@@ -71,6 +71,8 @@ continuing a saved conversation.
 
 ```sh
 soulsteads-harness --config agent.toml --home ./private-state capabilities
+soulsteads-harness --config agent.toml --home ./private-state run \
+  --skill meeting-action-items 'Read meeting.md and list decisions with owners and timestamps.'
 soulsteads-harness --config agent.toml --home ./private-state chat
 ```
 
@@ -81,15 +83,26 @@ describe the local selection and contain no package bodies. Mixed
 libraries report `format = "mixed"`, `root_formats` in search order and
 the selected `format` on each package.
 
-In chat, use `/skill meeting-action-items Read meeting.md and list the
-decisions with owners and timestamps.` Give the agent a separate workspace
-with a `read_file` grant if you want it to read those notes. The model can
-also choose from the visible catalog with `skill_activate` and read a
-package resource on demand with `skill_read`.
+Give the agent a separate workspace with a `read_file` grant to read the
+meeting notes. Use `-` as the task to read instructions from stdin. Add
+`--session SESSION_ID` to continue a conversation. In chat, use
+`/skill meeting-action-items Read meeting.md and list the decisions.`
+
+Both forms supply the selected instructions to the model for one turn.
+The journal keeps the task without the added instructions. Model answers
+and tool results can still contain skill text. The model can also choose
+from the visible catalog with `skill_activate` and request individual
+resources with `skill_read`.
+
+Supply a single local name and a nonempty task. Run separately from image
+input, remote skill selection, goal recovery and review waits. If a session
+reports changed grants, start a new session or review the changes before
+accepting them in a separate `run --session SESSION_ID --allow-grants-change` turn.
 
 The default skill approval mode is `allow`. With `approval = "ask"`,
-model calls need approval and manual chat activation is unavailable. Use
-`approval = "deny"` to disable discovery and both tools.
+model calls need approval. Manual selection requires effective `allow`
+for `skill_activate`, even with `--approve-ask`. Use `approval = "deny"` to
+disable discovery and both tools.
 
 ## OpenClaw behavior
 
@@ -144,17 +157,17 @@ Operators can still use an eligible skill explicitly for one turn.
 
 A Hermes skill may declare a name different from its folder. Use its
 declared name, its exact relative directory path or an unambiguous folder
-name with `/skill`, `skill_activate` and `skill_read`. Declared names
-take priority over aliases. The aliases only select admitted packages.
+name with `run --skill`, `/skill`, `skill_activate` and `skill_read`.
+Declared names take priority over aliases. The aliases only select admitted packages.
 Dependencies and setup instructions in frontmatter do not install or
 execute anything.
 
 In a verified Hermes `SKILL.md` body, Harness replaces
 `${HERMES_SKILL_DIR}` with the absolute package directory and
 `${HERMES_SESSION_ID}` with the current Harness conversation ID. This works
-for `/skill` and `skill_activate`. Outside a conversation, the session token
-stays literal. Expansion runs once, leaves other variables alone and never
-evaluates shell snippets or reads environment values.
+for `run --skill`, `/skill` and `skill_activate`. Outside a conversation,
+the session token stays literal. Expansion runs once, leaves other
+variables alone and never evaluates shell snippets or reads environment values.
 
 Use `skill_read` with a relative path or the expanded absolute path inside
 the selected package. For example, a skill can point to

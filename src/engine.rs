@@ -1287,7 +1287,7 @@ impl Engine {
         .await
     }
 
-    /// Run one operator-invoked chat turn with a configured skill. Use the
+    /// Run one operator-selected turn with a configured local skill. Use the
     /// normal activation reader and the effective read-only approval policy.
     /// Refuse before any model call if the skill cannot be loaded.
     pub async fn run_with_skill(
@@ -1302,7 +1302,8 @@ impl Engine {
             .map_err(HarnessError::Config)?;
         if self.policy.effective_approval(ACTIVATE, Effect::ReadOnly) != ApprovalMode::Allow {
             return Err(HarnessError::Config(
-                "/skill requires effective approval allow for skill_activate".into(),
+                "manual skill selection requires effective approval allow for skill_activate"
+                    .into(),
             ));
         }
         let mut tool = self

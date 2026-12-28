@@ -787,7 +787,8 @@ Hermes annotations
 `version`, `author`, `platforms`, `tags`, `related_skills`, and `requires_toolsets`.
 These annotations are inert in portable mode.
 The harness offers a bounded catalog and read-only activation and resource
-tools. In chat, `/skill NAME TASK` activates an eligible skill for one turn.
+tools. Select one eligible local skill for a turn with `run --skill NAME TASK`
+or `/skill NAME TASK` in chat. Both require effective `allow` for `skill_activate`.
 Use `[skills] approval = "deny"` to disable skills or `"ask"` to require
 approval. Invalid or changed packages cannot be used silently. Roots must be
 outside the writable workspace. Skill content is untrusted context.

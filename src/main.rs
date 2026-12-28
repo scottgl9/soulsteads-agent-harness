@@ -489,6 +489,17 @@ enum Cmd {
         /// Confirmation from excerpt for these bytes, workspace, agent and model.
         #[arg(long, requires = "attach")]
         confirm_excerpt: Option<String>,
+        /// Select one configured local skill for this turn. Requires effective
+        /// approval allow for skill_activate, including on --session resumes.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = [
+                "resume_goal", "wait_for_review", "recover_once", "allow_grants_change",
+                "image", "remote_skill_origin", "remote_skill_uri"
+            ]
+        )]
+        skill: Option<String>,
         /// Configured MCP server label for the one remote SKILL.md entry point to
         /// frame into this fresh run. Requires --remote-skill-uri.
         #[arg(
@@ -1796,6 +1807,7 @@ async fn main() -> ExitCode {
             image,
             attach,
             confirm_excerpt,
+            skill,
             remote_skill_origin,
             remote_skill_uri,
             sel,
@@ -1880,6 +1892,17 @@ async fn main() -> ExitCode {
             } else {
                 task
             };
+            if skill
+                .as_ref()
+                .is_some_and(|name| name.trim().is_empty() || task.trim().is_empty())
+            {
+                return fail(
+                    &HarnessError::Config(
+                        "--skill requires a skill name and a nonempty task".into(),
+                    ),
+                    jsonl,
+                );
+            }
             let task = if let Some(range) = attach {
                 let review = match reviewed_excerpt(&loaded, &home, &sel, &range) {
                     Ok(review) => review,
@@ -1946,16 +1969,17 @@ async fn main() -> ExitCode {
                     allow_instruction_change,
                     allow_grants_change,
                 };
-                match (remote_skill_origin, remote_skill_uri) {
-                    (Some(origin), Some(uri)) => {
+                match (skill, remote_skill_origin, remote_skill_uri) {
+                    (Some(name), None, None) => engine.run_with_skill(request, &name, cancel).await,
+                    (None, Some(origin), Some(uri)) => {
                         // Clap rejects incompatible run modes. The engine verifies
                         // fresh-session admission before journal or provider work.
                         engine
                             .run_with_remote_skill(request, &origin, &uri, cancel)
                             .await
                     }
-                    (None, None) => engine.run_with_images(request, images, cancel).await,
-                    _ => unreachable!("clap requires the remote skill selector pair"),
+                    (None, None, None) => engine.run_with_images(request, images, cancel).await,
+                    _ => unreachable!("clap requires one local skill or a remote selector pair"),
                 }
             };
             // Every exit path (completed, failed, cancelled, deadline, error)
