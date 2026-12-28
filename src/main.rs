@@ -3239,10 +3239,10 @@ async fn execute_workspace_edit(
         };
         let cancel = CancellationToken::new();
         let review = workspace_edit::preview(&workspace, request, loaded.config.limits.max_write_bytes, &cancel)?;
-        let receipt = review.receipt()?;
+        let selection = review.cli_confirmation(loaded, home)?;
         if let Some(expected) = confirm {
-            if expected != receipt { return Err(std::io::Error::other("The files or edit request changed. Preview again.")); }
-            let home = home.to_owned();
+            if expected != selection.code { return Err(std::io::Error::other("The files, edit request, profile or recovery home changed. Preview again.")); }
+            let home = selection.home;
             let stop = cancel.clone();
             let mut worker = tokio::task::spawn_blocking(move || workspace_edit::apply(&home, review, &stop));
             let report = tokio::select! {
@@ -3254,8 +3254,9 @@ async fn execute_workspace_edit(
             }.map_err(std::io::Error::other)??;
             Ok(serde_json::to_value(report)?)
         } else {
-            Ok(serde_json::json!({"status": "review", "workspace": workspace, "confirmation": receipt,
-                "files": review.changes(), "next": "Use workspace-edit apply with the same request and --confirm."}))
+            Ok(serde_json::json!({"status": "review", "workspace": workspace, "confirmation": selection.code,
+                "agent": loaded.config.agent.id, "profile": selection.profile, "home": selection.home,
+                "files": review.changes(), "next": "Use workspace-edit apply with the same profile, home, request and --confirm."}))
         }
     }.await;
     edit_output(result)

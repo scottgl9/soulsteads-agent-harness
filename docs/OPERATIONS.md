@@ -187,12 +187,20 @@ soulsteads-harness --config agent.toml workspace-edit apply --edits request.json
 soulsteads-harness workspace-edit recover EDIT_ID
 ```
 
-Use the same `--home` for all three commands. The request also accepts `-`
-for stdin. The review permits one unique exact replacement per file, up to
-eight existing workspace files and 2 MiB of file contents. The configured
-write limit still applies to each file. Paths through symlinks, hard-linked
-files, mounted files, `.git`, and special file metadata are refused. The
-workspace must sit outside the private Harness home and its control files.
+Check the agent, resolved profile and recovery home in the preview. Use
+the same `--home` for all three commands. Relative paths and symlinks that
+resolve to the same locations work. A different profile path, any change to
+its contents, or a moved or replaced home requires a fresh preview. Preview
+leaves a missing home untouched. Apply creates it privately. If another
+command creates it first, preview again. Older confirmation codes also need
+a fresh preview. Existing recovery records remain readable without a profile.
+
+The request also accepts `-` for stdin. The review permits one unique exact
+replacement per file, up to eight existing workspace files and 2 MiB of
+file contents. The configured write limit still applies to each file. Paths
+through symlinks, hard-linked files, mounted files, `.git`, and special file
+metadata are refused. The workspace must sit outside the private Harness
+home and its control files.
 
 Each file is exchanged individually. If a write fails or is canceled, a
 previous file may already have changed. Inspect the recovery ID in the

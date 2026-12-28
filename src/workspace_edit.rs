@@ -180,6 +180,14 @@ pub struct Review {
     files: Vec<FileEdit>,
 }
 
+/// The operator's selection belongs to the standalone confirmation only.
+/// Neither profile data nor its fingerprint belongs in recovery manifests.
+pub struct CliConfirmation {
+    pub home: PathBuf,
+    pub profile: PathBuf,
+    pub code: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Change<'a> {
     pub path: &'a str,
@@ -434,6 +442,46 @@ impl Review {
 
     pub fn receipt(&self) -> io::Result<String> {
         Ok(digest(&serde_json::to_vec(&("harness-edit-v1", self))?))
+    }
+
+    pub fn cli_confirmation(
+        &self,
+        loaded: &crate::config::Loaded,
+        home: &Path,
+    ) -> io::Result<CliConfirmation> {
+        // Resolve operator aliases without creating a missing home at preview.
+        // Bind both name and identity so moving or replacing an existing home
+        // requires reviewing the recovery destination again.
+        let home = crate::skills::canonical_or_projected(&std::path::absolute(home)?);
+        if home
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(refuse(
+                "cannot resolve '..' through a missing home component",
+            ));
+        }
+        let identity = match std::fs::metadata(&home) {
+            Ok(m) if m.is_dir() => Some((m.dev(), m.ino())),
+            Ok(_) => return Err(refuse("the Harness home must be a directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let profile = loaded.config_file.canonicalize()?;
+        let code = digest(&serde_json::to_vec(&(
+            "harness-cli-edit-v2",
+            &home,
+            identity,
+            &profile,
+            &loaded.config.agent.id,
+            &loaded.source_sha256,
+            self.receipt()?,
+        ))?);
+        Ok(CliConfirmation {
+            home,
+            profile,
+            code,
+        })
     }
 
     fn current_base(&self) -> io::Result<Dir> {
