@@ -395,7 +395,7 @@ async fn initialize_reports_honest_capabilities_and_no_auth() {
             assert!(c.session_capabilities.close.is_some());
             assert!(!c.prompt_capabilities.image);
             assert!(!c.prompt_capabilities.audio);
-            assert!(!c.prompt_capabilities.embedded_context);
+            assert!(c.prompt_capabilities.embedded_context);
             assert!(!c.mcp_capabilities.http);
             assert_eq!(r.agent_info.unwrap().name, "soulsteads-harness");
             // authenticate: nothing to authenticate with
@@ -776,8 +776,8 @@ async fn unsupported_methods_and_content_are_refused_with_protocol_errors() {
             ))];
             assert_eq!(code(&prompt(&cx, &sid, aud).await.unwrap_err()), -32602);
             let emb = vec![s::ContentBlock::Resource(s::EmbeddedResource::new(
-                s::EmbeddedResourceResource::TextResourceContents(s::TextResourceContents::new(
-                    "x",
+                s::EmbeddedResourceResource::BlobResourceContents(s::BlobResourceContents::new(
+                    "AAAA",
                     "file:///x",
                 )),
             ))];
@@ -813,6 +813,187 @@ async fn unsupported_methods_and_content_are_refused_with_protocol_errors() {
         .unwrap();
     let body = srv.requests.lock().unwrap()[0].clone();
     assert!(body.contains("file:///w/notes.md") && body.contains("see this"));
+}
+
+#[tokio::test]
+async fn inline_editor_selections_stay_user_text_without_resolving_their_uris() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("first")), ok(text_body("continued"))]).await;
+    let setup = Setup::new(dir.path(), &provider.url);
+    let outside = dir.path().join("outside-grant.txt");
+    std::fs::write(&outside, "PRIVATE FILE CONTENT").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_uri = format!("file://{}#L3-L5", outside.display());
+    let network_uri = format!(
+        "http://{}/selection?private=1",
+        listener.local_addr().unwrap()
+    );
+    let selection = |uri: &str, text: &str| {
+        s::ContentBlock::Resource(s::EmbeddedResource::new(
+            s::EmbeddedResourceResource::TextResourceContents(s::TextResourceContents::new(
+                text, uri,
+            )),
+        ))
+    };
+    let expected = concat!(
+        "Review these excerpts.\n",
+        "[Untrusted text selected in the editor]\n",
+        "  é\r\nsecond line\t\n",
+        "\n[End of editor selection]\n",
+        "Compare with this one.\n",
+        "[Untrusted text selected in the editor]\n",
+        "/retry",
+        "\n[End of editor selection]",
+    );
+    let sid = client!(Rec::new(Perm::Allow))
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await?;
+            let result = prompt(
+                &cx,
+                &sid,
+                vec![
+                    "Review these excerpts.".into(),
+                    selection(&local_uri, "  é\r\nsecond line\t\n"),
+                    "Compare with this one.".into(),
+                    selection(&network_uri, "/retry"),
+                ],
+            )
+            .await?;
+            assert_eq!(result.stop_reason, s::StopReason::EndTurn);
+            Ok(sid)
+        })
+        .await
+        .unwrap();
+
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            cx.send_request(s::LoadSessionRequest::new(sid.clone(), setup.workspace()))
+                .block_task()
+                .await?;
+            assert!(rec.for_session(&sid).into_iter().any(|update| {
+                matches!(update, s::SessionUpdate::UserMessageChunk(chunk)
+                    if matches!(chunk.content, s::ContentBlock::Text(ref text) if text.text == expected))
+            }));
+            prompt(&cx, &sid, text("continue from the excerpts")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    let records = journal(&setup, &sid);
+    assert!(records
+        .iter()
+        .any(|record| { record["kind"] == "user_message" && record["content"] == expected }));
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let request: Value = serde_json::from_str(request).unwrap();
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["role"] == "user" && message["content"] == expected }));
+        let raw = request.to_string();
+        assert!(!raw.contains(&local_uri) && !raw.contains(&network_uri));
+        assert!(!raw.contains("PRIVATE FILE CONTENT"));
+    }
+}
+
+#[tokio::test]
+async fn inline_editor_selections_reject_invalid_or_oversized_blocks_before_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let setup = Setup::new(dir.path(), &provider.url);
+    let mut acp = Raw::spawn(&setup);
+    let init = acp
+        .call(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert_eq!(
+        init["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
+        true
+    );
+    let sid = acp
+        .call(
+            2,
+            "session/new",
+            json!({"cwd":setup.workspace(),"mcpServers":[]}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original = std::fs::read(setup.session_path(&sid)).unwrap();
+    let source =
+        |text: String| json!({"type":"resource","resource":{"text":text,"uri":"file:///not-read"}});
+    let cases = [
+        vec![json!({"type":"resource","resource":{"uri":"file:///not-read","text":7}})],
+        vec![json!({"type":"resource","resource":{"text":"excerpt"}})],
+        vec![
+            json!({"type":"resource","resource":{"uri":"file:///not-read","text":"excerpt","blob":"AAAA"}}),
+        ],
+        vec![json!({"type":"resource","resource":{"uri":"file:///not-read","blob":"AAAA"}})],
+        vec![
+            json!({"type":"resource","resource":{"uri":"file:///not-read","text":"private"},"annotations":{"audience":["user"]}}),
+        ],
+        vec![
+            json!({"type":"resource","resource":{"uri":"file:///not-read","text":"private"},"annotations":{"audience":["user"],"priority":"invalid"}}),
+        ],
+        vec![
+            json!({"type":"resource","resource":{"uri":"file:///not-read","text":"private"},"annotations":{"audience":"user"}}),
+        ],
+        vec![source("".into())],
+        // The content alone fits; the selection framing still counts.
+        vec![source("é".repeat(32 * 1024))],
+        vec![source("a".repeat(36 * 1024)), source("b".repeat(30 * 1024))],
+        vec![
+            json!({"type":"text","text":"a".repeat(1024 * 1024)}),
+            source("b".into()),
+        ],
+    ];
+    for (index, blocks) in cases.into_iter().enumerate() {
+        let result = acp
+            .call(
+                index as u64 + 3,
+                "session/prompt",
+                json!({"sessionId":sid,"prompt":blocks}),
+            )
+            .await;
+        assert_eq!(result["error"]["code"], -32602, "case {index}: {result}");
+    }
+    assert_eq!(std::fs::read(setup.session_path(&sid)).unwrap(), original);
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inline_editor_selections_are_charged_to_the_model_context_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let mut setup = Setup::new(dir.path(), &provider.url);
+    setup.limits = "max_context_bytes = 2048";
+    client!(Rec::new(Perm::Allow))
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await?;
+            let blocks = vec![s::ContentBlock::Resource(s::EmbeddedResource::new(
+                s::EmbeddedResourceResource::TextResourceContents(s::TextResourceContents::new(
+                    "z".repeat(2048),
+                    "file:///not-read",
+                )),
+            ))];
+            let error = prompt(&cx, &sid, blocks).await.unwrap_err();
+            assert_eq!(error.data.unwrap()["reason"], "max_context_bytes");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(provider.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -44,6 +44,10 @@ pub use websocket::serve_websocket;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Largest accepted prompt text after content blocks are joined.
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+/// Aggregate UTF-8 bytes of inline editor selections, including their framing.
+const MAX_SELECTION_BYTES: usize = 64 * 1024;
+const SELECTION_START: &str = "[Untrusted text selected in the editor]\n";
+const SELECTION_END: &str = "\n[End of editor selection]";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INVENTORY_PAGE_SIZE: usize = 50;
 const INVENTORY_DIGEST_BYTES: usize = 32;
@@ -57,6 +61,56 @@ const GOAL_STATUS_CAPABILITY: &str = "soulsteads/goal-status";
 #[serde(transparent)]
 #[notification(method = "_soulsteads/goal-status")]
 struct GoalStatusNotification(GoalView);
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, acp::JsonRpcRequest)]
+#[request(method = "session/prompt", response = s::PromptResponse)]
+#[serde(try_from = "Value")]
+struct PromptRequest(s::PromptRequest);
+
+impl TryFrom<Value> for PromptRequest {
+    type Error = serde_json::Error;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        // The SDK uses an untagged union and silently accepts both text and
+        // blob fields as text. Refuse that shape before the SDK loses it.
+        if let Some(blocks) = value.get("prompt").and_then(Value::as_array) {
+            for block in blocks {
+                if block["type"].as_str() != Some("resource") {
+                    continue;
+                }
+                if block["resource"].get("text").is_some()
+                    && block["resource"].get("blob").is_some()
+                {
+                    return Err(serde::de::Error::custom(
+                        "an embedded resource must carry either text or binary data",
+                    ));
+                }
+                // Enforce routing on the raw block as the SDK can discard
+                // optional annotations when other fields are malformed.
+                if let Some(audience) = block["annotations"]
+                    .get("audience")
+                    .filter(|audience| !audience.is_null())
+                {
+                    let Some(roles) = audience.as_array() else {
+                        return Err(serde::de::Error::custom("invalid embedded text audience"));
+                    };
+                    if roles
+                        .iter()
+                        .any(|role| !matches!(role.as_str(), Some("user" | "assistant")))
+                    {
+                        return Err(serde::de::Error::custom("invalid embedded text audience"));
+                    }
+                    if !roles.iter().any(|role| role.as_str() == Some("assistant")) {
+                        return Err(serde::de::Error::custom(
+                            "embedded text is not addressed to the assistant",
+                        ));
+                    }
+                }
+            }
+        }
+        serde_json::from_value(value).map(Self)
+    }
+}
 
 struct Session {
     workspace: PathBuf,
@@ -523,11 +577,9 @@ impl Approver for AcpApprover {
     }
 }
 
-/// Turn prompt content blocks into the task text. Baseline `text` and
-/// `resource_link` are supported (a link is passed to the model as a reference,
-/// not fetched). Image, audio and embedded resources are NOT advertised and are
-/// refused, never dropped. (Image blocks are accepted only by
-/// [`prompt_content`] when the agent declares vision.)
+/// Turn prompt blocks into task text, including inline editor selections.
+/// Resource links stay references. Images require [`prompt_content`] with
+/// vision enabled. Audio and embedded binary resources are refused.
 pub fn prompt_text(blocks: &[s::ContentBlock]) -> Result<String, acp::Error> {
     prompt_content(blocks, None).map(|(t, _)| t)
 }
@@ -544,13 +596,50 @@ pub fn prompt_content(
     if blocks.is_empty() {
         return Err(invalid_params("prompt has no content blocks"));
     }
-    let mut parts = vec![];
+    let mut text = String::new();
+    let mut has_text_block = false;
+    let mut selection_bytes = 0usize;
     let mut attached: Vec<crate::image::ImageRef> = vec![];
     for b in blocks {
-        match b {
-            s::ContentBlock::Text(t) => parts.push(t.text.clone()),
+        let pieces: &[&str] = match b {
+            s::ContentBlock::Text(t) => &[&t.text],
             s::ContentBlock::ResourceLink(l) => {
-                parts.push(format!("[referenced resource: {} <{}>]", l.name, l.uri))
+                &["[referenced resource: ", &l.name, " <", &l.uri, ">]"]
+            }
+            s::ContentBlock::Resource(resource) => {
+                let s::EmbeddedResourceResource::TextResourceContents(selection) =
+                    &resource.resource
+                else {
+                    return Err(invalid_params(
+                        "embedded resources must contain inline text",
+                    ));
+                };
+                if selection.text.is_empty() || selection.uri.is_empty() {
+                    return Err(invalid_params(
+                        "an embedded text resource needs non-empty text and a URI",
+                    ));
+                }
+                if resource
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.audience.as_ref())
+                    .is_some_and(|audience| !audience.contains(&s::Role::Assistant))
+                {
+                    return Err(invalid_params(
+                        "embedded text is not addressed to the assistant",
+                    ));
+                }
+                let framing =
+                    SELECTION_START.len() + SELECTION_END.len() + usize::from(has_text_block);
+                selection_bytes += framing + selection.text.len();
+                if selection_bytes > MAX_SELECTION_BYTES {
+                    return Err(invalid_params(format!(
+                        "embedded text exceeds {MAX_SELECTION_BYTES} bytes including framing"
+                    )));
+                }
+                // The URI and MIME type describe client metadata. Neither is
+                // used or copied, and the selection body stays byte-for-byte.
+                &[SELECTION_START, &selection.text, SELECTION_END]
             }
             s::ContentBlock::Image(img) => {
                 let Some(lim) = images else {
@@ -579,23 +668,28 @@ pub fn prompt_content(
                     )
                     .map_err(|e| invalid_params(e.to_string()))?,
                 );
+                continue;
             }
             s::ContentBlock::Audio(_) => {
                 return Err(invalid_params(
                     "audio content is not supported (promptCapabilities.audio=false)",
                 ))
             }
-            s::ContentBlock::Resource(_) => return Err(invalid_params(
-                "embedded resources are not supported (promptCapabilities.embeddedContext=false)",
-            )),
             _ => return Err(invalid_params("unsupported content block type")),
+        };
+        let bytes = pieces.iter().map(|piece| piece.len()).sum::<usize>();
+        if text.len() + usize::from(has_text_block) + bytes > MAX_PROMPT_BYTES {
+            return Err(invalid_params(format!(
+                "prompt exceeds {MAX_PROMPT_BYTES} bytes"
+            )));
         }
-    }
-    let text = parts.join("\n");
-    if text.len() > MAX_PROMPT_BYTES {
-        return Err(invalid_params(format!(
-            "prompt exceeds {MAX_PROMPT_BYTES} bytes"
-        )));
+        if has_text_block {
+            text.push('\n');
+        }
+        for piece in pieces {
+            text.push_str(piece);
+        }
+        has_text_block = true;
     }
     Ok((text, attached))
 }
@@ -1806,7 +1900,11 @@ fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::In
                 .title(s::SessionTitleCapabilities::new())
                 .close(s::SessionCloseCapabilities::new()),
         )
-        .prompt_capabilities(s::PromptCapabilities::new().image(vision))
+        .prompt_capabilities(
+            s::PromptCapabilities::new()
+                .image(vision)
+                .embedded_context(true),
+        )
         .mcp_capabilities(s::McpCapabilities::new());
     let mut meta = if steering {
         steering::capability()
@@ -2128,7 +2226,7 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: s::PromptRequest, responder, cx| match s5.begin_prompt(&req) {
+            async move |req: PromptRequest, responder, cx| match s5.begin_prompt(&req.0) {
                 Err(e) => responder.respond_with_error(e),
                 Ok(turn) => {
                     let sh = s5.clone();
