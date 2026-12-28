@@ -2130,25 +2130,39 @@ async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_r
         );
         let c = CancellationToken::new();
         let token = c.clone();
+        // Keep the real child alive until it has recorded its PID. Blocking
+        // work prevents Tokio from auto-advancing the paused checker clock.
+        tokio::time::pause();
         let marker = f.ws().join("test.pid");
-        let wait_marker = marker.clone();
-        let cancellation = tokio::spawn(async move {
-            if cancel_run {
-                for _ in 0..100 {
-                    if wait_marker.exists() {
+        let started = tokio::task::spawn_blocking(move || {
+            let limit = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                {
+                    if cancel_run {
                         token.cancel();
-                        return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    return pid;
                 }
-                panic!("command did not start");
+                assert!(std::time::Instant::now() < limit, "command did not start");
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
         let o = f.run_cancel("verify", None, c).await;
-        cancellation.await.unwrap();
+        tokio::time::resume();
+        let pid = started.await.unwrap();
         assert_ne!(o.status, RunStatus::Completed, "{o:?}");
         if cancel_run {
             assert_eq!(o.status, RunStatus::Cancelled);
+        } else {
+            assert_eq!(o.status, RunStatus::Failed, "{o:?}");
+            assert!(o
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("before_stop_check_timeout"));
         }
         let j = f.journal(&o.session_id);
         assert!(!decisions(&j).contains(&"complete".to_string()));
@@ -2182,7 +2196,6 @@ async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_r
             "unknown command effects require reconciliation"
         );
         assert_eq!(f.calls(), 2);
-        let pid: i32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
         for _ in 0..100 {
             if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
                 break;
