@@ -2208,7 +2208,7 @@ async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     let setup = Setup::new(dir.path(), &server.url);
     let file = setup.workspace().join("notes");
     std::fs::write(setup.workspace().join("long"), "review this ".repeat(95)).unwrap();
-    std::fs::write(&file, "hidden-before\nselected418\nhidden-after").unwrap();
+    std::fs::write(&file, "hidden-before\ncancelled412\nhidden-after").unwrap();
     let pty = open_pty();
     let child = spawn_terminal_session(
         &pty,
@@ -2239,8 +2239,9 @@ async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     pty.resize(96, 28);
     pty.type_bytes(b"/attach notes:2-2\r");
     assert!(pty.wait_for_rendered("y to draft", 5));
+    assert!(pty.wait_for_rendered("cancelled412", 5));
     let visible = pty.rendered_text();
-    assert!(visible.contains("selected418") && visible.contains("fake-model"));
+    assert!(visible.contains("fake-model"));
     assert!(!visible.contains("hidden"));
     pty.type_bytes(b"\x1b[200~y\r\x1b[201~");
     std::thread::sleep(Duration::from_millis(80));
@@ -2248,7 +2249,11 @@ async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     pty.type_bytes(b"\x1b");
     assert!(pty.wait_for_rendered("Compose", 5));
     assert!(server.requests.lock().unwrap().is_empty());
+    // A partial redraw can show Compose with the previous review's footer.
+    // Wait for this snapshot before changing the source or confirming it.
+    std::fs::write(&file, "hidden-before\nselected418\nhidden-after").unwrap();
     pty.type_bytes(b"/attach notes:2-2\r");
+    assert!(pty.wait_for_rendered("selected418", 5));
     assert!(pty.wait_for_rendered("y to draft", 5));
     std::fs::write(&file, "hidden-before\nchanged\nhidden-after").unwrap();
     pty.type_bytes(b"y");
@@ -2258,7 +2263,7 @@ async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     assert!(pty.wait_for_rendered("Excerpt received", 10));
     pty.type_bytes(b"/attach notes:2-2\r");
     assert!(pty.wait_for_rendered("y to draft", 5));
-    assert!(pty.rendered_text().contains("changed"));
+    assert!(pty.wait_for_rendered("changed", 5));
     pty.type_bytes(b"\x1b");
     assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"/exit\r");
@@ -2270,6 +2275,7 @@ async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     assert!(
         !sent.contains("hidden-after")
             && !sent.contains("hidden-before")
+            && !sent.contains("cancelled412")
             && !sent.contains("changed")
     );
 }
