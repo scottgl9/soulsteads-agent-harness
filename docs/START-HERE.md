@@ -243,22 +243,27 @@ Responses API, also select `/config kind openai-responses` and supply an
 explicit environment reference. No existing provider credentials or
 provider-specific options are carried across.
 
-`/config cancel` discards the draft. Save creates a new private config
-alongside the current config (or the first profile at the chosen path) without
-changing the original or starting a connection. Other existing configuration,
-including grants, stays the same. Exit and
-start **a new session** using the path shown in the TUI:
+`/config cancel` discards the draft. After saving a first profile, review the
+model and endpoint in the terminal and enter `/config start`. Enter your first
+message when the composer is ready. Later, a bare interactive `chat --tui`
+offers the private default for the same review. Use `/config cancel` to
+decline or `/config review` to see the currently saved profile again. A file
+that changed after review needs a fresh confirmation.
+
+When you create a profile from an existing agent configuration, the wizard
+saves a separate file with the same grants. Start a new session with it
+using the path shown in the terminal:
 
 ```sh
 soulsteads-harness --config NEW_PROFILE_PATH --home YOUR_HOME chat --tui
 ```
 
-If you start again with only `chat --tui`, Harness prints an explicit
-relaunch command for the saved first profile rather than guessing which
-profile to use. If you supplied model or workspace overrides, retain those
-when selecting the config. For a source build using `--system`, retain that flag and the same explicit state path when relaunching. Do not resume an old session using the new profile;
-old sessions remain pinned to their
-original endpoint and model.
+Explicit `--config` and `SOULSTEADS_HARNESS_CONFIG` still select the named
+profile. A custom default that grants tools or adds agent settings requires
+an explicit `--config`. Keep any model or workspace overrides when selecting
+the config. For a source build using `--system`, keep that flag and the same
+explicit state path. Saved sessions remain pinned to their original endpoint
+and model.
 
 ## Inspect and recover
 

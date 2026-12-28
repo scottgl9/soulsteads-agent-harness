@@ -1233,6 +1233,7 @@ async fn main() -> ExitCode {
             ..
         }
     );
+    let mut startup_profile = None;
     let (cfg_path, first_run, create_parent) = match cli.config.clone() {
         Some(path) => {
             let missing = first_run_allowed
@@ -1247,6 +1248,15 @@ async fn main() -> ExitCode {
             };
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path, true, true),
+                Ok(metadata) if metadata.is_file() && terminal_ui::View::supported()
+                    && matches!(&cli.cmd, Cmd::Chat { sel, .. } if sel.workspace.is_none()) => {
+                    let Cmd::Chat { sel, .. } = &cli.cmd else { unreachable!("first-run chat") };
+                    match terminal_config::PendingFirstProfile::load(&path, true, sel.model.as_deref()) {
+                        Ok(profile) => startup_profile = Some(profile),
+                        Err(error) => return fail(&HarnessError::Config(error.into()), jsonl),
+                    }
+                    (path, true, true)
+                }
                 Ok(metadata) if metadata.is_file() && terminal_config::safe_existing_default_profile(&path) => {
                     // A bare restart may offer a complete command. If the
                     // operator supplied a selection, never suggest a command
@@ -1688,6 +1698,7 @@ async fn main() -> ExitCode {
                 allow_grants_change,
                 first_run,
                 create_parent,
+                startup_profile,
             )
             .await
         }
@@ -3029,7 +3040,7 @@ async fn prepare(
 
 const CHAT_HELP: &str = r"Chat commands
 
-  /config               Set up a new local LLM profile (TUI only)
+  /config               Set up a new local LLM profile or use /config start (TUI)
   /model                Review saved model profiles (TUI only)
   /storage              Review terminal preferences storage (TUI only)
   /status               Show the model, workspace, session and last turn
@@ -3237,8 +3248,9 @@ async fn chat(
     approve_ask: bool,
     mut allow_instruction_change: bool,
     mut allow_grants_change: bool,
-    first_run: bool,
+    mut first_run: bool,
     create_parent: bool,
+    mut startup_profile: Option<terminal_config::PendingFirstProfile>,
 ) -> ExitCode {
     if tui && !terminal_ui::View::supported() {
         return fail(
@@ -3426,6 +3438,9 @@ async fn chat(
                         .into(),
                 );
             }
+            if let Some(profile) = &startup_profile {
+                ui.notice(profile.description());
+            }
             loop {
                 let next = tokio::select! {
                     biased;
@@ -3454,6 +3469,67 @@ async fn chat(
                 if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                     ui.notice("Finish with /config save or /config cancel first.".into());
                     continue;
+                }
+                if first_run && command == "/config" && !config_wizard.active() {
+                    match arguments.trim() {
+                        "start" => {
+                            let Some(profile) = startup_profile.take() else {
+                                ui.notice("Use /config review to review the saved first profile before starting a chat.".into());
+                                continue;
+                            };
+                            match profile.confirm(sel.model.as_deref()) {
+                                Ok(config) => {
+                                    if let Err(error) = check_workspace_selection(
+                                        &config,
+                                        &home,
+                                        sel.workspace.as_deref(),
+                                    ) {
+                                        ui.notice(terminal_safe(&error.to_string(), false));
+                                        continue;
+                                    }
+                                    let _ = ui.switch_history(&session_store, None);
+                                    reset_session_input(ui, &mut input, &mut ack);
+                                    loaded = config;
+                                    session = None;
+                                    allow_instruction_change = false;
+                                    allow_grants_change = false;
+                                    first_run = false;
+                                    ui.notice(
+                                        "Profile ready. Type a message to start your chat.".into(),
+                                    );
+                                    continue 'runtime;
+                                }
+                                Err(error) => ui.notice(error.into()),
+                            }
+                            continue;
+                        }
+                        "review" => {
+                            startup_profile = match terminal_config::PendingFirstProfile::load(
+                                &loaded.config_file,
+                                create_parent,
+                                sel.model.as_deref(),
+                            ) {
+                                Ok(profile) => {
+                                    ui.notice(profile.description());
+                                    Some(profile)
+                                }
+                                Err(error) => {
+                                    ui.notice(error.into());
+                                    None
+                                }
+                            };
+                            continue;
+                        }
+                        "cancel" if startup_profile.is_some() => {
+                            startup_profile = None;
+                            ui.notice(
+                                "Profile selection canceled. Use /config review to see it again."
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 if command == "/storage" {
                     review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
@@ -3499,7 +3575,25 @@ async fn chat(
                 }
                 match command {
                     "" => {}
-                    "/config" => ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())),
+                    "/config" => {
+                        ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref()));
+                        if let Some((path, digest)) = config_wizard.take_first_saved() {
+                            startup_profile = match terminal_config::PendingFirstProfile::load(&path, create_parent, sel.model.as_deref()) {
+                                Ok(profile) if profile.matches_saved(&digest) => {
+                                    ui.notice(profile.description());
+                                    Some(profile)
+                                }
+                                Ok(_) => {
+                                    ui.notice("The saved profile changed. Use /config review to review it again.".into());
+                                    None
+                                }
+                                Err(error) => {
+                                    ui.notice(error.into());
+                                    None
+                                }
+                            };
+                        }
+                    }
                     "/exit" | "/quit" => {
                         ui.close();
                         return ExitCode::SUCCESS;
@@ -3529,6 +3623,7 @@ async fn chat(
                     "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
                         ui.notice("usage: /skill <name> <task>".into());
                     }
+                    "/retry" | "/compact" | "/skill" if needs_model_setup && first_run => ui.notice("Set up a first profile with /config, then use /config start.".into()),
                     "/retry" | "/compact" | "/skill" if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
                     "/retry" | "/compact" | "/skill" => {
                         input.restore_next(line);
@@ -3538,6 +3633,7 @@ async fn chat(
                         "unknown command {}; {CHAT_HELP}",
                         terminal_safe(c, false)
                     )),
+                    _ if needs_model_setup && first_run => ui.notice("Review the first profile with /config review or start setup with /config.".into()),
                     _ if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
                     _ => {
                         input.restore_next(line);

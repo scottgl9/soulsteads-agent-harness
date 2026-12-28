@@ -119,6 +119,142 @@ pub(crate) fn safe_existing_default_profile(path: &Path) -> bool {
     })
 }
 
+/// The first-profile wizard writes a deliberately small no-tools profile.
+/// Keep that boundary when offering a file implicitly on a later launch.
+pub(crate) struct PendingFirstProfile {
+    path: PathBuf,
+    default_path: bool,
+    fingerprint: (u64, u64, i64, i64),
+    loaded: Loaded,
+    endpoint: String,
+    model: String,
+}
+
+impl PendingFirstProfile {
+    pub(crate) fn load(
+        path: &Path,
+        default_path: bool,
+        model_override: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        use std::os::unix::fs::MetadataExt;
+        const LIMIT: u64 = 16 * 1024;
+        let unavailable = "The first profile must be a private, regular file. Choose it explicitly with --config if you trust it.";
+        let (anchor, parent) = if default_path {
+            default_profile_parent(path, false)?
+        } else {
+            let parent = path
+                .parent()
+                .ok_or(unavailable)?
+                .canonicalize()
+                .map_err(|_| unavailable)?;
+            let meta = parent.metadata().map_err(|_| unavailable)?;
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+                return Err(unavailable);
+            }
+            (parent.clone(), parent)
+        };
+        let physical = parent.join(path.file_name().ok_or(unavailable)?);
+        let file = private::open_read(&anchor, &physical).map_err(|_| unavailable)?;
+        let fingerprint = |meta: std::fs::Metadata| {
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.mode() & 0o7077 != 0
+                || meta.len() > LIMIT
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(unavailable);
+            }
+            Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        };
+        let original = fingerprint(file.metadata().map_err(|_| unavailable)?)?;
+        let mut source = String::new();
+        (&file)
+            .take(LIMIT + 1)
+            .read_to_string(&mut source)
+            .map_err(|_| unavailable)?;
+        if source.len() as u64 > LIMIT
+            || fingerprint(file.metadata().map_err(|_| unavailable)?)? != original
+        {
+            return Err("The first profile changed while it was being read. Review it again.");
+        }
+        let invalid =
+            "This file is more than a first-run LLM profile. Use --config to choose it explicitly.";
+        let mut table: toml::Table = toml::from_str(&source).map_err(|_| invalid)?;
+        let provider = table.remove("provider").ok_or(invalid)?;
+        let provider_table = provider.as_table().ok_or(invalid)?;
+        if table != toml::from_str::<toml::Table>(FIRST_PROFILE).expect("static first profile")
+            || provider_table
+                .keys()
+                .any(|key| !matches!(key.as_str(), "base_url" | "model" | "kind" | "api_key_env"))
+        {
+            return Err(invalid);
+        }
+        let config: Config = toml::from_str(&source).map_err(|_| invalid)?;
+        config.validate().map_err(|_| invalid)?;
+        let base = config
+            .provider
+            .base_url
+            .as_deref()
+            .and_then(endpoint)
+            .ok_or(invalid)?;
+        let endpoint = base.to_string();
+        if let Some(key) = &config.provider.api_key_env {
+            if !env_name(key) || (base.scheme() != "https" && !loopback(&base)) {
+                return Err(invalid);
+            }
+        }
+        let model = model_override
+            .or(config.provider.model.as_deref())
+            .filter(|model| model_id(model))
+            .ok_or(invalid)?
+            .to_owned();
+        let digest = sha256_hex(source.as_bytes());
+        let loaded = Loaded {
+            config,
+            config_file: physical,
+            config_dir: parent,
+            config_sha256: digest.clone(),
+            source_sha256: digest,
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            default_path,
+            fingerprint: original,
+            loaded,
+            endpoint,
+            model,
+        })
+    }
+
+    pub(crate) fn description(&self) -> String {
+        format!("Review saved profile\nModel: {}\nEndpoint: {}\nUse /config start to start a chat. Use /config cancel to decline.", self.model, self.endpoint)
+    }
+
+    pub(crate) fn confirm(self, model_override: Option<&str>) -> Result<Loaded, &'static str> {
+        let current = Self::load(&self.path, self.default_path, model_override).map_err(|_| {
+            "The saved profile changed or became unsafe. Use /config review to review it again."
+        })?;
+        if current.fingerprint != self.fingerprint
+            || current.loaded.source_sha256 != self.loaded.source_sha256
+            || current.loaded.config_file != self.loaded.config_file
+            || current.model != self.model
+            || current.endpoint != self.endpoint
+        {
+            return Err("The saved profile changed. Use /config review to review it again.");
+        }
+        if needs_setup(&current.loaded.config.provider, model_override) {
+            return Err(
+                "Set the profile's credential environment variable before starting this chat.",
+            );
+        }
+        Ok(current.loaded)
+    }
+
+    pub(crate) fn matches_saved(&self, digest: &str) -> bool {
+        self.loaded.source_sha256 == digest
+    }
+}
+
 const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
 
 #[derive(Default)]
@@ -127,6 +263,7 @@ pub(crate) struct Wizard {
     first_run: bool,
     create_parent: bool,
     workspace: Option<PathBuf>,
+    first_saved: Option<(PathBuf, String)>,
 }
 
 struct Draft {
@@ -343,11 +480,16 @@ impl Wizard {
             first_run,
             create_parent,
             workspace,
+            first_saved: None,
         }
     }
 
     pub(crate) fn active(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(crate) fn take_first_saved(&mut self) -> Option<(PathBuf, String)> {
+        self.first_saved.take()
     }
 
     pub(crate) fn command(
@@ -426,8 +568,15 @@ impl Wizard {
                     self.create_parent,
                     self.workspace.as_deref(),
                 ) {
-                    Ok(path) => {
+                    Ok((path, digest)) => {
                         self.draft = None;
+                        if self.first_run {
+                            self.first_saved = Some((path.clone(), digest));
+                            return format!(
+                                "LLM profile saved: {}",
+                                crate::terminal_safe(&path.display().to_string(), false)
+                            );
+                        }
                         return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any. Retain --system if used.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
                     }
                     Err(note) => return note.into(),
@@ -469,7 +618,7 @@ impl Draft {
         first_run: bool,
         create_parent: bool,
         workspace: Option<&Path>,
-    ) -> Result<PathBuf, &'static str> {
+    ) -> Result<(PathBuf, String), &'static str> {
         let (Some(base), Some(model)) = (&self.endpoint, &self.model) else {
             return Err("Set both endpoint and model before saving.");
         };
@@ -557,7 +706,7 @@ impl Draft {
             private::rename_new(&anchor, &temp, &target).map_err(|_| {
                 "Could not publish the private profile without replacing an existing file."
             })?;
-            Ok(target)
+            Ok((target, checked.source_sha256))
         })();
         if result.is_err() {
             private::remove_quiet(&anchor, &temp);

@@ -1440,7 +1440,11 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let srv = start(vec![ok(text_body("First profile works."))]).await;
+    let srv = start(vec![
+        ok(text_body("First profile works.")),
+        ok(text_body("Reviewed restart works.")),
+    ])
+    .await;
     let home = d.path().join("new home's data");
     let profile_dir = d.path().join(".soulsteads/harness");
     let path = profile_dir.join("llm-profile.toml");
@@ -1459,10 +1463,20 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
     pty.type_bytes(b"/config model first-model\r/config key-env none\r/config save\r");
     assert!(pty.wait_for_rendered("LLM profile saved", 10));
-    pty.type_bytes(b"/exit\r");
-    assert_eq!(finish(child, 10).0, Some(0));
+    assert!(pty.wait_for_rendered("Review saved profile", 5));
+    assert!(pty.wait_for_rendered(&srv.url, 5));
+    assert!(pty.wait_for_rendered("Model: first-model", 5));
     assert!(srv.requests.lock().unwrap().is_empty());
     assert!(!home.exists());
+    pty.type_bytes(b"/config start\r");
+    assert!(pty.wait_for_rendered("Profile ready", 5));
+    assert!(!home.exists());
+    assert!(srv.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"Hello first profile\r");
+    assert!(pty.wait_for_rendered("First profile works", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
     assert_eq!(
         profile_dir.metadata().unwrap().permissions().mode() & 0o777,
         0o700
@@ -1473,8 +1487,7 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     assert!(config.config.grants.tools.is_empty());
     assert!(config.config.mcp_servers.is_empty());
 
-    // The original bare invocation must give a copyable explicit relaunch
-    // path without starting the provider or mutating the saved profile.
+    // A noninteractive invocation still requires an explicit relaunch.
     let original = std::fs::read(&path).unwrap();
     let pty = open_pty();
     let child = spawn_terminal_optional_config(&pty, None, &home, true, false, true, &[]);
@@ -1505,16 +1518,65 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
         assert!(!err.contains("soulsteads-harness --config"));
     }
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert!(srv.requests.lock().unwrap().is_empty());
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
 
     let pty = open_pty();
-    let child = spawn_terminal(&pty, &path, &home, true, true, true);
-    assert!(pty.wait_for_rendered("Compose", 10));
-    pty.type_bytes(b"Hello first profile\r");
-    assert!(pty.wait_for_rendered("First profile works", 10));
+    let child = spawn_terminal_optional_config(
+        &pty,
+        None,
+        &home,
+        true,
+        true,
+        true,
+        &[
+            std::ffi::OsStr::new("--model"),
+            std::ffi::OsStr::new("explicit-model"),
+        ],
+    );
+    assert!(pty.wait_for_rendered("Review saved profile", 10));
+    assert!(pty.wait_for_rendered("Model: explicit-model", 5));
+    pty.resize(48, 16);
+    assert!(pty.wait_for_rendered(&srv.url, 5));
+    pty.type_bytes(b"/config cancel\r");
+    assert!(pty.wait_for_rendered("Profile selection canceled", 5));
+    pty.type_bytes(b"do not send this\r");
+    assert!(pty.wait_for_rendered("Review the first profile", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    pty.type_bytes(b"/config review\r");
+    assert!(pty.wait_for_rendered("Review saved profile", 5));
+
+    // A pending review is invalidated even by a mode change.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    pty.type_bytes(b"/config start\r");
+    assert!(pty.wait_for_rendered("changed or became unsafe", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    pty.type_bytes(b"/config review\r/status\r");
+    assert!(pty.wait_for_rendered("No turn started in this chat", 5));
+    let changed = String::from_utf8(original.clone())
+        .unwrap()
+        .replace("first-model", "changed-model");
+    std::fs::write(&path, changed).unwrap();
+    pty.type_bytes(b"/config start\r");
+    assert!(pty.wait_for_rendered("The saved profile changed.", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    std::fs::write(&path, &original).unwrap();
+
+    pty.resize(112, 22);
+    pty.type_bytes(b"/config review\r");
+    assert!(pty.wait_for_rendered("Review saved profile", 5));
+    pty.type_bytes(b"/config start\r");
+    assert!(pty.wait_for_rendered("Profile ready", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    pty.type_bytes(b"Hello reviewed restart\r");
+    assert!(pty.wait_for_rendered("Reviewed restart works", 10));
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
-    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("first-model"));
+    assert!(requests[1].contains("explicit-model"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1759,6 +1821,7 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
     let child = spawn_terminal(&pty, &cfg, &s.home(), true, true, true);
     assert!(pty.wait_for_rendered("Compose", 10));
     pty.resize(52, 16);
+    assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"request edit once\r");
     assert!(pty.wait_for_rendered("Review workspace edits", 5));
     assert!(pty.wait_for_rendered("a.txt", 5));
