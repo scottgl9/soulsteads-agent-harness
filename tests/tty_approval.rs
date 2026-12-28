@@ -33,7 +33,7 @@ fn open_pty() -> Pty {
     unsafe {
         #[cfg(target_os = "linux")]
         let (m, sfd, slave_path) = {
-            let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
             assert!(m >= 0);
             assert_eq!(libc::grantpt(m), 0);
             assert_eq!(libc::unlockpt(m), 0);
@@ -92,6 +92,32 @@ fn open_pty() -> Pty {
             out,
             slave_path,
             dimensions: Mutex::new((96, 28)),
+        }
+    }
+}
+
+// Drop kills and reaps a fixture child even when an assertion panics before
+// finish. Dropping std::process::Child alone does neither.
+struct PtyChild(Child);
+
+impl std::ops::Deref for PtyChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PtyChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 }
@@ -219,7 +245,7 @@ impl Pty {
 }
 
 /// `chat` with the pty as controlling terminal; stdin is a pipe (task lines).
-fn spawn_chat(pty: &Pty, cfg: &std::path::Path, home: &std::path::Path) -> Child {
+fn spawn_chat(pty: &Pty, cfg: &std::path::Path, home: &std::path::Path) -> PtyChild {
     spawn_chat_with_input(pty, cfg, home, false)
 }
 
@@ -228,7 +254,7 @@ fn spawn_chat_with_input(
     cfg: &std::path::Path,
     home: &std::path::Path,
     terminal_stdin: bool,
-) -> Child {
+) -> PtyChild {
     spawn_chat_with_terminal(pty, cfg, home, terminal_stdin, false)
 }
 
@@ -238,7 +264,7 @@ fn spawn_chat_with_terminal(
     home: &std::path::Path,
     terminal_stdin: bool,
     terminal_stderr: bool,
-) -> Child {
+) -> PtyChild {
     spawn_terminal(pty, cfg, home, terminal_stdin, terminal_stderr, false)
 }
 
@@ -249,7 +275,7 @@ fn spawn_terminal(
     terminal_stdin: bool,
     terminal_stderr: bool,
     tui: bool,
-) -> Child {
+) -> PtyChild {
     spawn_terminal_session(pty, cfg, home, terminal_stdin, terminal_stderr, tui, None)
 }
 
@@ -261,7 +287,7 @@ fn spawn_terminal_session(
     terminal_stderr: bool,
     tui: bool,
     session: Option<&str>,
-) -> Child {
+) -> PtyChild {
     use std::ffi::OsStr;
     let args = session.map(|id| [OsStr::new("--session"), OsStr::new(id)]);
     spawn_terminal_optional_config(
@@ -283,7 +309,7 @@ fn spawn_terminal_optional_config(
     terminal_stderr: bool,
     tui: bool,
     args: &[&std::ffi::OsStr],
-) -> Child {
+) -> PtyChild {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     if let Some(cfg) = cfg {
@@ -334,10 +360,10 @@ fn spawn_terminal_optional_config(
             Ok(())
         });
     }
-    c.spawn().unwrap()
+    PtyChild(c.spawn().unwrap())
 }
 
-fn finish(mut child: Child, secs: u64) -> (Option<i32>, String) {
+fn finish(mut child: PtyChild, secs: u64) -> (Option<i32>, String) {
     drop(child.stdin.take());
     let t = Instant::now();
     loop {
@@ -568,11 +594,9 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(srv.requests.lock().unwrap().len(), 5);
-    assert!(
-        std::fs::read_to_string(&journal)
-            .unwrap()
-            .contains("Explicit continuation only.")
-    );
+    assert!(std::fs::read_to_string(&journal)
+        .unwrap()
+        .contains("Explicit continuation only."));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1129,7 +1153,7 @@ fn terminal_safe_escapes_every_control_class_and_keeps_readable_newlines() {
 
 #[test]
 fn approval_details_show_every_argv_element_or_refuse() {
-    use soulsteads_harness::interactive::{MAX_APPROVAL_DISPLAY, approval_details};
+    use soulsteads_harness::interactive::{approval_details, MAX_APPROVAL_DISPLAY};
     use soulsteads_harness::policy::ApprovalRequest;
     let req = |args: serde_json::Value| ApprovalRequest {
         session_id: "s".into(),
