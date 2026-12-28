@@ -179,3 +179,66 @@ fn home_created_between_preview_and_apply_needs_a_fresh_review() {
     edit.stale("home", "tester.toml", &review);
     success(edit.apply("home", "tester.toml", &edit.preview("home")));
 }
+
+#[test]
+fn recovery_reports_growth_and_preserves_the_displaced_file_location() {
+    use std::os::unix::fs::MetadataExt;
+
+    let edit = Edit::new();
+    let applied = success(edit.apply("home", "tester.toml", &edit.preview("home")));
+    let id = applied["recovery"].as_str().unwrap();
+    let recover = || success(edit.run("home", "missing.toml", &["recover", id]));
+    let original = || {
+        success(edit.run(
+            "home",
+            "missing.toml",
+            &["recover", id, "--original", "note"],
+        ))
+    };
+    let workspace = edit.0.path().join("ws");
+    let note = workspace.join("note");
+    let initial = recover();
+    let first = &initial["files"][0]["observed"];
+    assert_eq!(first["current"], "proposed");
+    let name = first["preserved_name"].as_str().unwrap();
+    let displaced = workspace.join(name);
+    let check = |expected: &str| {
+        let report = recover();
+        let observed = &report["files"][0]["observed"];
+        assert_eq!(observed["current"], expected, "{report}");
+        assert_eq!(observed["preserved_name"], name);
+        assert_eq!(original(), "first\n");
+        assert_eq!(fs::read(&displaced).unwrap(), b"first\n");
+    };
+    for (text, expected) in [
+        ("second\n!", "changed"),
+        ("second!", "changed"),
+        ("x", "changed"),
+        ("first\n", "original"),
+    ] {
+        fs::write(&note, text).unwrap();
+        check(expected);
+        assert_eq!(fs::read_to_string(&note).unwrap(), text);
+    }
+
+    // A sparse file much larger than an edit must not need a content read.
+    fs::File::options()
+        .write(true)
+        .open(&note)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let before = fs::metadata(&note).unwrap();
+    check("changed");
+    let after = fs::metadata(&note).unwrap();
+    assert_eq!((before.ino(), before.len()), (after.ino(), after.len()));
+    fs::remove_file(&note).unwrap();
+    check("unavailable");
+    assert!(!note.exists());
+
+    fs::remove_file(displaced).unwrap();
+    let report = recover();
+    assert!(report["files"][0]["observed"]["preserved_name"].is_null());
+    assert_eq!(original(), "first\n");
+    assert!(!note.exists());
+}

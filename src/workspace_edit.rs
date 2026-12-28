@@ -485,6 +485,23 @@ impl FileEdit {
     fn path(&self) -> &str {
         &self.first.edit.path
     }
+
+    fn current_version(&self, parent: &Dir, name: &OsStr) -> io::Result<&'static str> {
+        let (current, stamp) = open_owned(parent, name, self.stamp.device)?;
+        // A different length rules out both versions without reading an
+        // arbitrarily large file that the user saved after applying the edit.
+        if stamp.len != self.before.len() as u64 && stamp.len != self.after.len() as u64 {
+            return Ok("changed");
+        }
+        let text = load_file(&current, &stamp, stamp.len as usize)?;
+        Ok(if text == self.before {
+            "original"
+        } else if text == self.after {
+            "proposed"
+        } else {
+            "changed"
+        })
+    }
 }
 
 impl Fragment {
@@ -850,20 +867,16 @@ pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_
         if Directory::new(&parent)? != file.parent {
             return Ok(serde_json::json!({"current": "parent_changed"}));
         }
-        let (current, stamp) = open_owned(&parent, name, file.stamp.device)?;
-        let text = load_file(&current, &stamp, file.before.len().max(file.after.len()))?;
-        let position = if text == file.before {
-            "original"
-        } else if text == file.after {
-            "proposed"
-        } else {
-            "changed"
-        };
+        // The displaced file may still be available after the user removes
+        // the current file. Only look for it in the verified original parent.
         let artifact = temporary(id, index);
         let kept = parent.stat_nofollow(Path::new(&artifact)).is_ok();
-        Ok::<_, io::Error>(
-            serde_json::json!({"current": position, "preserved_name": kept.then_some(artifact)}),
-        )
+        let mut observed = match file.current_version(&parent, name) {
+            Ok(position) => serde_json::json!({"current": position}),
+            Err(error) => serde_json::json!({"current":"unavailable","detail":error.to_string()}),
+        };
+        observed["preserved_name"] = serde_json::json!(kept.then_some(artifact));
+        Ok::<_, io::Error>(observed)
     };
     let files: Vec<_> = manifest.review.files.iter().enumerate().map(|(index, file)| {
         serde_json::json!({
