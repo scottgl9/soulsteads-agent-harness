@@ -33,6 +33,7 @@ mod clipboard;
 mod history;
 mod markdown;
 mod sessions;
+mod transcript;
 
 const INK: Color = Color::Rgb(221, 229, 238);
 const MUTED: Color = Color::Rgb(150, 167, 188);
@@ -95,6 +96,7 @@ struct State {
     approval: Option<Approval>,
     sessions: Option<sessions::Picker>,
     storage_menu: Option<String>,
+    transcript_panel: Option<transcript::Panel>,
 }
 #[derive(Default)]
 struct Turn {
@@ -134,6 +136,7 @@ impl Tool {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Command guide"),
+    ("/find", "Search loaded prompts and replies"),
     ("/config", "Set up a new local LLM profile"),
     (
         "/copy",
@@ -229,6 +232,7 @@ impl View {
             approval: None,
             sessions: None,
             storage_menu: None,
+            transcript_panel: None,
         })))
     }
     pub(crate) fn supported() -> bool {
@@ -369,6 +373,7 @@ impl View {
         s.activity = None;
         s.activity_expanded = false;
         s.reveal_activity = false;
+        s.transcript_panel = None;
         s.command_choice = 0;
         s.scroll = 0;
         s.viewport = None;
@@ -523,6 +528,7 @@ impl View {
         if during_work
             && s.sessions.is_none()
             && s.storage_menu.is_none()
+            && s.transcript_panel.is_none()
             && matches!(&input, KeyEvent::Key(k) if k.code == KeyCode::Esc && k.kind == KeyEventKind::Press)
         {
             return Ok(Some("/stop".into()));
@@ -535,6 +541,7 @@ impl View {
                     } else if k.code == KeyCode::Esc {
                         s.sessions = None;
                         s.storage_menu = None;
+                        s.transcript_panel = None;
                     }
                 }
             }
@@ -588,6 +595,21 @@ impl View {
             }
             return Ok(None);
         }
+        if let Some(panel) = s.transcript_panel.as_mut() {
+            if matches!(&input, KeyEvent::Key(k) if k.kind != KeyEventKind::Release && interrupt(*k))
+            {
+                interrupt_process();
+                return Ok(None);
+            }
+            match panel.input(&input) {
+                transcript::Action::Keep => return Ok(None),
+                transcript::Action::Close => {
+                    s.transcript_panel = None;
+                    return Ok(None);
+                }
+                transcript::Action::ResumeInput => s.transcript_panel = None,
+            }
+        }
         match input {
             KeyEvent::Key(k) if k.kind != KeyEventKind::Release => {
                 match k.code {
@@ -598,6 +620,9 @@ impl View {
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::F(7) => return Ok(Some("/model".into())),
                     KeyCode::F(8) => return Ok(Some("/storage".into())),
+                    KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        s.transcript_panel = Some(transcript::Panel::find(""));
+                    }
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.recall_prompt(false)
                     }
@@ -643,10 +668,23 @@ impl View {
                         s.recall = None;
                         s.draft.clear();
                         s.command_choice = 0;
-                        if text.split_whitespace().next() == Some("/copy") {
-                            let note = s.copy_latest(&text);
-                            s.push_notice(&note);
-                            return Ok(None);
+                        match command {
+                            "/copy" => {
+                                let note = s.copy_latest(&text);
+                                s.push_notice(&note);
+                                return Ok(None);
+                            }
+                            "/find" => {
+                                let query =
+                                    text.trim_start().strip_prefix("/find").unwrap_or("").trim();
+                                s.transcript_panel = Some(transcript::Panel::find(query));
+                                return Ok(None);
+                            }
+                            "/help" => {
+                                s.transcript_panel = Some(transcript::Panel::help());
+                                return Ok(None);
+                            }
+                            _ => {}
                         }
                         if text.contains('\0') {
                             return Ok(None);
@@ -863,6 +901,8 @@ impl State {
                 self.viewport = None;
                 let hint = if self.approval.is_some() {
                     "Enlarge terminal\nEsc denies this request"
+                } else if self.transcript_panel.is_some() {
+                    "Enlarge terminal\nEsc returns to chat"
                 } else if self.sessions.is_some() || self.storage_menu.is_some() {
                     "Enlarge terminal\nEsc closes the picker"
                 } else if working {
@@ -968,6 +1008,15 @@ impl State {
                     frame,
                     body.union(suggestions).union(composer).union(footer),
                     compact,
+                );
+                return;
+            }
+            if let (None, Some(panel)) = (&self.approval, self.transcript_panel.as_mut()) {
+                self.viewport = None;
+                panel.render(
+                    frame,
+                    body.union(suggestions).union(composer).union(footer),
+                    self.past.iter().chain(self.current.iter()),
                 );
                 return;
             }
@@ -1142,7 +1191,8 @@ impl State {
                 );
             }
             frame.render_widget(&self.editor, composer);
-            let hints = "  Enter send · F2 activity · F6 sessions · F7 models · F8 storage · /help";
+            let hints =
+                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · /help";
             let footer_text = if working && compact {
                 "Esc cancel · Enter queue".into()
             } else if working {
@@ -1154,9 +1204,9 @@ impl State {
             } else if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nF6 sessions · F7 models · F8 storage".into()
+                "Enter send · Alt+Enter ↵\nCtrl-F find · /help · F6/F7".into()
             } else if compact {
-                "Enter send · F6/F7 pick".into()
+                "Enter send · Ctrl-F find".into()
             } else if !self.session.is_empty() && footer.width >= 96 {
                 format!(
                     "{hints} · {}",

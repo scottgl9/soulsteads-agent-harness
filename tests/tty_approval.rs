@@ -517,6 +517,101 @@ async fn modern_chat_uses_real_terminal_and_expands_activity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("First saved reply.")),
+        ok(text_body("Latest [TRACE] reply.")),
+        ok(text_body("Draft was sent explicitly.")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let profile = setup.config_path();
+    let home = setup.home();
+    let (session, journal) = seed_tui_session(
+        &profile,
+        &home,
+        b"First [TRACE] prompt\nSecond prompt\n/exit\n",
+    );
+    let saved = std::fs::read(&journal).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &profile, &home, true, true, true, Some(&session));
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.resize(42, 14);
+    assert!(pty.wait_for_rendered("Ctrl-F find", 5));
+    pty.type_bytes(b"/help\r");
+    assert!(pty.wait_for_rendered("/find [text]", 5));
+    assert!(pty.wait_for_rendered("/copy [code]", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+
+    pty.type_bytes(b"/find [tRaCe]\r");
+    assert!(pty.wait_for_rendered("1/2", 5));
+    assert!(pty.wait_for_rendered("[TRACE] reply.", 5));
+    pty.type_bytes(b"\x1b[B");
+    assert!(pty.wait_for_rendered("2/2", 5));
+    assert!(pty.wait_for_rendered("[TRACE] prompt", 5));
+    pty.type_bytes(b"\x1b[A");
+    assert!(pty.wait_for_rendered("1/2", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+
+    pty.type_bytes(b"Keep this unsent draft\x06absent");
+    assert!(pty.wait_for_rendered("No matching prompts", 5));
+    pty.resize(28, 10);
+    assert!(pty.wait_for_rendered("Find in transcript", 5));
+    pty.resize(27, 9);
+    assert!(pty.wait_for_rendered("Esc returns to chat", 5));
+    pty.type_bytes(b"\x1b");
+    pty.resize(42, 14);
+    assert!(pty.wait_for_rendered("Keep this unsent draft", 5));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&journal).unwrap(), saved);
+
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Draft was sent explicitly.", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].contains("Keep this unsent draft"));
+    assert!(!requests[2].contains("/find [tRaCe]") && !requests[2].contains("absent"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_find_yields_to_a_new_approval_without_answering_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        Step {
+            delay_ms: 900,
+            ..ok(calls_body(&[(
+                "write",
+                "write_file",
+                r#"{"path":"find-approval.txt","content":"should not be written"}"#,
+            )]))
+        },
+        ok(text_body("The edit was declined.")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.grants_extra = r#"approval = { write_file = "ask" }"#;
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"Should I say yes?\r\x06yes");
+    assert!(pty.wait_for_rendered("Find: yes", 5));
+    assert!(pty.wait_for_rendered("Type yes, then Enter to allow once.", 10));
+    pty.type_bytes(b"\x06\r");
+    assert!(pty.wait_for_rendered("Find: yes", 5));
+    assert!(!setup.workspace().join("find-approval.txt").exists());
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("The edit was declined.", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_retry_has_its_own_timeline_entry() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("Initial reply."))]).await;
