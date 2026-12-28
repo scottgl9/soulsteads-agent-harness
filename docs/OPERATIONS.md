@@ -515,6 +515,34 @@ opt-in hard bound on message-content bytes, with older tool results eligible
 for elision. It does not measure tokens. The current task and authoritative
 instructions remain protected.
 
+### Check the model destination
+
+Use `context preview --destination` before sending a task, especially when
+several profiles use the same model ID or an environment variable selects
+the server. Use the same `--config`, `--home`, `--session`, `--model` and
+`--workspace` choices you plan to use with `run`.
+
+```sh
+soulsteads-harness --config agent.toml context preview --destination --format json "Check the release ledger."
+```
+
+The optional `destination` object lists the adapter, selected model and
+HTTP(S) origin (scheme, host and non-default port). Keep this output private
+if the model name or host identifies an internal service. Harness omits the
+path and hides the origin for URLs with user information, a query or a
+fragment. An unsafe or unrecognized label appears as `null` in JSON and
+`(hidden)` in text. A missing endpoint or a profile the adapter rejects
+still fails the preview.
+
+`declared_streaming`, `declared_vision` and `declared_tool_calls` describe
+the local configuration and adapter. `probed` is always `false`. Preview
+reads no provider key and sends no request. Use `capabilities` to review
+tool grants separately. The display records a point in time. A later command
+resolves its configuration again, and a resumed session still checks the
+endpoint path even when the displayed origin matches.
+
+### Compact a session
+
 `context compact --session SESSION_ID` (or `/compact` in chat) makes one
 bounded, tool-free summary request with the configured provider. Validated
 checkpoints leave original journal records intact. A failed or interrupted

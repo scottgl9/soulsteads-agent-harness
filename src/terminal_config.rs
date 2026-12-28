@@ -313,7 +313,7 @@ fn loopback(u: &reqwest::Url) -> bool {
     })
 }
 
-fn model_id(s: &str) -> bool {
+pub(super) fn model_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && s.bytes()
@@ -329,9 +329,24 @@ fn env_name(s: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Do not let URL normalization promote a path to a visible host when the
+/// operator omitted the authority (for example, https:///private).
+pub(super) fn display_origin(raw: &str) -> Option<String> {
+    let url = endpoint(raw)?;
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case(url.scheme())
+        || rest.starts_with('/')
+        || rest.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
 fn safe_origin(raw: &str) -> String {
-    endpoint(raw)
-        .map(|u| format!("{} (path omitted)", u.origin().ascii_serialization()))
+    display_origin(raw)
+        .map(|origin| format!("{origin} (path omitted)"))
         .unwrap_or_else(|| "(not set or hidden for privacy)".into())
 }
 

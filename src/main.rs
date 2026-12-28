@@ -824,6 +824,10 @@ enum ContextCmd {
         allow_grants_change: bool,
         #[command(flatten)]
         sel: Selection,
+        /// Include the configured HTTP(S) origin, model and declared features.
+        /// Omits the URL path and makes no provider request.
+        #[arg(long)]
+        destination: bool,
         #[arg(long, value_enum, default_value = "text")]
         format: PreviewFormat,
     },
@@ -2980,6 +2984,7 @@ async fn main() -> ExitCode {
                     allow_instruction_change,
                     allow_grants_change,
                     sel,
+                    destination,
                     format,
                 },
         } => {
@@ -3019,11 +3024,25 @@ async fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(e) => return fail(&e, jsonl),
             };
+            let destination = destination.then(|| {
+                PreviewDestination::new(&loaded.config.provider, engine.provider.capabilities())
+            });
             match format {
                 PreviewFormat::Json => {
-                    println!("{}", serde_json::to_string(&p).unwrap_or_default())
+                    #[derive(serde::Serialize)]
+                    struct Report<'a> {
+                        #[serde(flatten)]
+                        preview: &'a soulsteads_harness::engine::ContextPreview,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        destination: Option<PreviewDestination>,
+                    }
+                    let report = Report {
+                        preview: &p,
+                        destination,
+                    };
+                    println!("{}", serde_json::to_string(&report).unwrap_or_default())
                 }
-                PreviewFormat::Text => print!("{}", preview_text(&p)),
+                PreviewFormat::Text => print!("{}", preview_text(&p, destination.as_ref())),
             }
             ExitCode::from(if p.verdict == "would_refuse" { 6 } else { 0 })
         }
@@ -3284,7 +3303,48 @@ fn steer_rejected(code: &str, why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn preview_text(p: &soulsteads_harness::engine::ContextPreview) -> String {
+#[derive(serde::Serialize)]
+struct PreviewDestination {
+    provider: &'static str,
+    model: Option<String>,
+    origin: Option<String>,
+    declared_streaming: bool,
+    declared_vision: bool,
+    declared_tool_calls: bool,
+    probed: bool,
+}
+
+impl PreviewDestination {
+    fn new(
+        cfg: &soulsteads_harness::config::ProviderConfig,
+        caps: soulsteads_harness::provider::Capabilities,
+    ) -> Self {
+        let origin = cfg
+            .resolve_base_url()
+            .ok()
+            .and_then(|base| terminal_config::display_origin(&base));
+        // Keep namespace/model:tag IDs, but omit URLs and local path prefixes.
+        let displayable = terminal_config::model_id(&caps.model)
+            && caps
+                .model
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."));
+        Self {
+            provider: caps.provider,
+            model: displayable.then_some(caps.model),
+            origin,
+            declared_streaming: caps.streaming,
+            declared_vision: caps.vision,
+            declared_tool_calls: caps.tool_calls,
+            probed: false,
+        }
+    }
+}
+
+fn preview_text(
+    p: &soulsteads_harness::engine::ContextPreview,
+    destination: Option<&PreviewDestination>,
+) -> String {
     let b = &p.protected;
     let verdict = match p.verdict {
         "fits" => "FITS",
@@ -3301,6 +3361,18 @@ fn preview_text(p: &soulsteads_harness::engine::ContextPreview) -> String {
     }
 
     out += &format!("  request     first model request of the next run ({target})\n");
+    if let Some(d) = destination {
+        let origin = d.origin.as_deref().unwrap_or("(hidden)");
+        let model = d.model.as_deref().unwrap_or("(hidden)");
+        out += &format!(
+            "  destination {} · {model} · {origin} (path omitted)\n",
+            d.provider
+        );
+        out += &format!(
+            "  declared    streaming {} · vision {} · tool calls {} (no server probe)\n",
+            d.declared_streaming, d.declared_vision, d.declared_tool_calls
+        );
+    }
     out += &format!(
         "  limit       {} bytes of message content{}\n",
         p.max_context_bytes,

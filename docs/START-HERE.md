@@ -88,6 +88,15 @@ In the same terminal, set `HARNESS_BASE_URL` to your server's actual
 `api_key_env` line and supply the key privately through that environment
 variable, not in the config or in shell history.
 
+In a source build, [check the selected server and model](OPERATIONS.md#check-the-model-destination)
+before sending a message. This offline preview omits the URL path and
+shows the settings declared by the adapter. It sends no prompt.
+
+```bash
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  context preview --destination 'Read README.md and tell me what this project is for.'
+```
+
 On Linux, Harness loads system CA roots at startup even for a plain HTTP
 endpoint. In a minimal container, install the system CA bundle (for example
 `ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.

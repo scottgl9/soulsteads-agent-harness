@@ -7,6 +7,178 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
 }
 
+fn preview_cli(dir: &std::path::Path, config: &str, route: &str) -> Command {
+    let file = dir.join("preview.toml");
+    std::fs::write(&file, config).unwrap();
+    let mut command = bin();
+    command
+        .env_clear()
+        .env("HOME", dir)
+        .env("ROUTE", route)
+        .arg("--config")
+        .arg(file)
+        .arg("--home")
+        .arg(dir.join("home"))
+        .args(["context", "preview", "PRIVATE_TASK"]);
+    command
+}
+
+#[test]
+fn preview_destination_uses_the_selected_model_and_origin_only_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let config = "[agent]\nid='check'\n[provider]\nbase_url_env='ROUTE'\nmodel='original-id'\n\
+                  api_key_env='ABSENT_KEY'\nvision=true\nstream=false\n";
+    let preview = |args: &[&str]| {
+        let out = preview_cli(dir.path(), config, &format!("{origin}/PRIVATE_PATH/v1"))
+            .args(["--model", "local/qwen:4"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let report = String::from_utf8(out.stdout).unwrap();
+        for hidden in ["PRIVATE_", "ABSENT_KEY", "original-id"] {
+            assert!(!report.contains(hidden), "{report}");
+        }
+        report
+    };
+    let plain = preview(&[]);
+    assert!(!plain.contains(&origin) && !plain.contains("local/qwen:4"));
+    let text = preview(&["--destination"]);
+    for marker in [
+        &origin[..],
+        "path omitted",
+        "local/qwen:4",
+        "openai-compat",
+        "no server probe",
+    ] {
+        assert!(text.contains(marker), "{text}");
+    }
+    let baseline: serde_json::Value =
+        serde_json::from_str(&preview(&["--format", "json"])).unwrap();
+    let mut detailed: serde_json::Value =
+        serde_json::from_str(&preview(&["--destination", "--format", "json"])).unwrap();
+    let destination = detailed
+        .as_object_mut()
+        .unwrap()
+        .remove("destination")
+        .unwrap();
+    assert_eq!(baseline, detailed);
+    assert_eq!(
+        destination,
+        serde_json::json!({
+            "origin": origin, "provider": "openai-compat", "model": "local/qwen:4",
+            "declared_streaming": false, "declared_vision": true,
+            "declared_tool_calls": true, "probed": false
+        })
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!dir.path().join("home").exists());
+}
+
+#[test]
+fn preview_destination_hides_unsafe_labels_and_keeps_the_budget_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[agent]\nid='check'\n[provider]\nbase_url_env='ROUTE'\nmodel='default'\n\
+                  [limits]\nmax_context_bytes=64\n";
+    for (raw, model) in [
+        ("https://user:PRIVATE@example.org/api", "PRIVATE\nlabel"),
+        ("https://example.org/?key=PRIVATE", "PRIVATE\u{1b}[32m"),
+        ("https://example.org/#PRIVATE", "/PRIVATE/model"),
+        ("https:///PRIVATE", "../PRIVATE/model"),
+        ("https:PRIVATE", "https://PRIVATE/model"),
+        ("file:///PRIVATE", "PRIVATE label"),
+        ("PRIVATE", "PRIVATE?label"),
+    ] {
+        for format in ["json", "text"] {
+            let out = preview_cli(dir.path(), config, raw)
+                .args(["--destination", "--model", model, "--format", format])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(6), "{out:?}");
+            assert!(out.stderr.is_empty());
+            let report = String::from_utf8(out.stdout).unwrap();
+            assert!(!report.to_ascii_uppercase().contains("PRIVATE"));
+            if format == "text" {
+                assert!(
+                    report.contains("WOULD BE REFUSED") && report.matches("(hidden)").count() == 2
+                );
+                continue;
+            }
+            let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(json["verdict"], "would_refuse");
+            let dest = &json["destination"];
+            assert_eq!(dest["provider"], "openai-compat");
+            assert!(dest["model"].is_null() && dest["origin"].is_null());
+        }
+    }
+    assert!(!dir.path().join("home").exists());
+}
+
+#[test]
+fn preview_destination_respects_inline_precedence_and_offline_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[agent]\nid='check'\n[provider]\nkind='openai-responses'\n\
+                  base_url='http://[::1]:8031/PRIVATE/v1'\nbase_url_env='ROUTE'\nmodel='review'\n\
+                  api_key_env='ABSENT_KEY'\nstream=true\n";
+    let out = preview_cli(dir.path(), config, "https://other.example/v1")
+        .args(["--destination", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(!report.contains("PRIVATE") && !report.contains("other.example"));
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let dest = &json["destination"];
+    assert_eq!(dest["provider"], "openai-responses");
+    assert_eq!(dest["origin"], "http://[::1]:8031");
+    assert_eq!(dest["model"], "review");
+    assert_eq!(dest["declared_streaming"], true);
+    assert_eq!(dest["declared_vision"], false);
+    assert_eq!(dest["probed"], false);
+}
+
+#[test]
+fn preview_destination_keeps_the_complete_endpoint_pin_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "https://example.org/PRIVATE/v1");
+    let sid = "11111111-1111-4111-8111-111111111111";
+    let journal = setup.seed(sid, &[]);
+    let original = std::fs::read(&journal).unwrap();
+    let config = setup.toml().replace(
+        "base_url = \"https://example.org/PRIVATE/v1\"",
+        "base_url_env = \"ROUTE\"",
+    );
+    for route in [
+        setup.url,
+        "https://example.org/different",
+        "https://other.example/v1",
+    ] {
+        let out = preview_cli(dir.path(), &config, route)
+            .args(["--session", sid, "--destination", "--format", "json"])
+            .output()
+            .unwrap();
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert!(!report.contains("PRIVATE") && !report.contains("different"));
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        if route == setup.url {
+            assert!(out.status.success(), "{json}");
+            assert_eq!(json["destination"]["origin"], "https://example.org");
+        } else {
+            assert!(!out.status.success());
+            assert_eq!(json["code"], "provider_mismatch");
+            assert!(json.get("destination").is_none());
+        }
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn capabilities_explains_missing_ca_roots_for_chat_completions() {
