@@ -43,19 +43,14 @@ pub(crate) fn project(
         }
         return permitted_workspace(loaded, path).map(Some);
     }
+    let Some(root) = &loaded.config.grants.workspace else {
+        return loaded.context_project();
+    };
     // The engine resolves a configured root from the invoking directory.
     // Only an explicit --workspace override must already be absolute.
-    loaded
-        .config
-        .grants
-        .workspace
-        .as_deref()
-        .map(|root| {
-            let path = std::path::absolute(root)
-                .map_err(|e| HarnessError::Config(format!("grants.workspace: {e}")))?;
-            permitted_workspace(loaded, &path)
-        })
-        .transpose()
+    let path = std::path::absolute(root)
+        .map_err(|e| HarnessError::Config(format!("grants.workspace: {e}")))?;
+    permitted_workspace(loaded, &path).map(Some)
 }
 
 pub(crate) enum ResultView {

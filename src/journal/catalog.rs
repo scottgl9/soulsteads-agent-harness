@@ -15,12 +15,27 @@ impl SessionState {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct LocalProject {
+    pub(super) path: PathBuf,
+    from_context: bool,
+}
+
 impl SessionStore {
-    pub(crate) fn with_local_project(mut self, project: Option<&Path>) -> Self {
-        self.local_project = project
-            .and_then(|path| path.canonicalize().ok())
-            .and_then(|path| path.to_str().map(str::to_owned));
-        self
+    pub(crate) fn with_local_project(
+        mut self,
+        workspace: Option<&Path>,
+        loaded: &crate::config::Loaded,
+    ) -> Result<Self, HarnessError> {
+        let path = match workspace {
+            Some(root) => root.canonicalize().ok(),
+            None => loaded.context_project()?,
+        };
+        self.local_project = path.map(|path| LocalProject {
+            path,
+            from_context: workspace.is_none(),
+        });
+        Ok(self)
     }
 
     pub(crate) fn check_local_project(
@@ -33,9 +48,18 @@ impl SessionStore {
         if state.grants_workspace.is_some() && next_workspace.is_some() {
             return Ok(());
         }
+        // Older Hermes conversations recorded no project. Identical prompt
+        // text cannot prove which project they belonged to.
+        let current = self.local_project.as_ref();
+        if state.project().is_none() && current.is_some_and(|p| p.from_context) {
+            return Err(HarnessError::SessionInvalid(
+                "session has no recorded project. Reopen without a workspace or context project"
+                    .into(),
+            ));
+        }
         if state
             .project()
-            .is_some_and(|source| Some(source) != self.local_project.as_deref().map(Path::new))
+            .is_some_and(|source| Some(source) != current.map(|p| p.path.as_path()))
         {
             return Err(HarnessError::SessionInvalid(
                 "local session belongs to another project".into(),

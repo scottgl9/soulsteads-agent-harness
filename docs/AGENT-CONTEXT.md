@@ -75,6 +75,24 @@ the first group with nonempty guidance.
 4. Use `.cursorrules` followed by `.cursor/rules/*.mdc` in filename order
    there. The rules directory may contain up to 64 entries.
 
+## Find a local conversation
+
+When you omit `grants.workspace`, the CLI and terminal group new
+conversations by the canonical Hermes `project` directory. The label
+applies even when the project has no guidance files. `project_subdir`
+only selects instructions. Neither setting grants file access.
+
+A configured workspace takes precedence, including a narrower
+`--workspace` selection. This keeps a working checkout separate from a
+directory of shared rules. ACP uses the editor's explicit working directory.
+
+Earlier conversations with no recorded project remain unscoped. Find
+them with `sessions list --all-projects` or `/sessions all`. To continue
+one, use the same agent and data home with `project`, `project_subdir`
+and `grants.workspace` omitted. If this changes the instructions, review
+them before using `run --allow-instruction-change`. Resuming does not
+assign the old conversation to a project.
+
 ## Verify the configuration
 
 Run a local check before sending a request. It shows the context size and

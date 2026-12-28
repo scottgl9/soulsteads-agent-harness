@@ -246,8 +246,10 @@ The original `sessions` command still lists agent-wide IDs, including
 archived sessions. `sessions list` includes titles, using a first-prompt
 excerpt when needed. A `limited` result indicates the recent inventory
 reached a directory, journal, size or result limit. A tool-free chat can
-record its configured project without receiving a file grant. Conversations
-without a configured project stay in the unscoped inventory.
+record its configured project without receiving a file grant. Without a
+workspace, a [Hermes project](AGENT-CONTEXT.md#find-a-local-conversation)
+also scopes new local conversations. Conversations without a recorded
+project stay in the unscoped inventory.
 
 ### Choose a saved model
 

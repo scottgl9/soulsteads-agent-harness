@@ -299,3 +299,149 @@ async fn dropping_file_grants_keeps_the_project_on_resume_and_fork() {
             .is_none_or(Vec::is_empty)
     );
 }
+
+// Use a different cwd so the test also checks config-relative resolution.
+async fn hermes_cli(s: &Setup<'_>, project: &str, workspace: &str, args: &[&str]) -> Output {
+    let config = s.dir.join("hermes.toml");
+    let text = format!(
+        "[agent]\nid='tester'\n[agent.context]\nformat='hermes'\nroot='profile'\n{project}\n\
+         [provider]\nbase_url='{}'\nmodel='fake-model'\n[grants]\ntools=[]\n{workspace}\n",
+        s.url
+    );
+    fs::write(&config, text).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .current_dir(s.workspace())
+        .arg("--config")
+        .arg(config)
+        .arg("--home")
+        .arg(s.home())
+        .args(args)
+        .output()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hermes_project_scopes_local_history_without_granting_a_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let server = start((0..3).map(|_| ok(text_body("Recorded"))).collect()).await;
+    let s = Setup::new(dir, &server.url);
+    fs::create_dir_all(dir.join("profile")).unwrap();
+    fs::write(dir.join("profile/SOUL.md"), "Test assistant").unwrap();
+    for project in ["alpha", "beta"] {
+        fs::create_dir_all(dir.join(project).join("api")).unwrap();
+        fs::write(dir.join(project).join("AGENTS.md"), "Shared rules").unwrap();
+    }
+    let invoke = async |project: &str, workspace: &str, args: &[&str]| {
+        hermes_cli(&s, project, workspace, args).await
+    };
+    let alpha = "project='alpha'\nproject_subdir='api'";
+    let beta = "project='beta'";
+    let run = invoke(alpha, "", &["run", "Alpha notes"]).await;
+    assert!(run.status.success(), "{run:?}");
+    let list = value(invoke(alpha, "", &["sessions", "list"]).await);
+    let row = &list["sessions"][0];
+    let id = row["session_id"].as_str().unwrap();
+    assert_eq!(
+        row["project"],
+        dir.join("alpha").canonicalize().unwrap().to_str().unwrap()
+    );
+    let original = fs::read(s.session_path(id)).unwrap();
+    let header: Value =
+        serde_json::from_slice(original.split(|&x| x == b'\n').next().unwrap()).unwrap();
+    assert_eq!(header["local_project"], row["project"]);
+    assert!(header["workspace"].is_null());
+    assert!(header.get("acp_cwd").is_none());
+    assert_eq!(header["tools"], serde_json::json!([]));
+    assert!(
+        value(invoke(beta, "", &["sessions", "list"]).await)["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let all = value(invoke(beta, "", &["sessions", "list", "--all-projects"]).await);
+    assert_eq!(all["sessions"][0]["session_id"], id);
+    for args in [
+        vec![
+            "run",
+            "--session",
+            id,
+            "--allow-instruction-change",
+            "--allow-grants-change",
+            "Wrong project",
+        ],
+        vec!["fork", id],
+        vec!["sessions", "rename", id, "Wrong title"],
+        vec!["sessions", "archive", id],
+        vec!["sessions", "list", "--branches-of", id],
+        vec!["sessions", "list", "--workspace", dir.to_str().unwrap()],
+    ] {
+        let out = invoke(beta, "", &args).await;
+        assert!(!out.status.success(), "{args:?} {out:?}");
+    }
+    assert_eq!(fs::read(s.session_path(id)).unwrap(), original);
+    value(invoke(alpha, "", &["sessions", "rename", id, "Alpha title"]).await);
+    let fork = value(invoke(alpha, "", &["fork", id]).await);
+    let child = fork["session_id"].as_str().unwrap();
+    let branch = value(
+        invoke(
+            "project='alpha'",
+            "",
+            &["sessions", "list", "--branches-of", id],
+        )
+        .await,
+    );
+    assert_eq!(branch["sessions"][0]["session_id"], child);
+    let resume = invoke(alpha, "", &["run", "--session", child, "Continue"]).await;
+    assert!(resume.status.success(), "{resume:?}");
+    // When configured, the working checkout takes precedence over the rules tree.
+    let run = invoke(alpha, "workspace='.'", &["run", "Working notes"]).await;
+    assert!(run.status.success(), "{run:?}");
+    let current = value(invoke(beta, "workspace='.'", &["sessions", "list"]).await);
+    assert_eq!(current["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        current["sessions"][0]["project"],
+        s.workspace().canonicalize().unwrap().to_str().unwrap()
+    );
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        let body: Value = serde_json::from_str(request).unwrap();
+        assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
+    }
+}
+
+#[tokio::test]
+async fn a_hermes_project_does_not_adopt_an_unscoped_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Saved")), ok(text_body("Resumed"))]).await;
+    let s = Setup::new(dir.path(), &server.url);
+    fs::create_dir(dir.path().join("profile")).unwrap();
+    fs::write(dir.path().join("profile/SOUL.md"), "Assistant").unwrap();
+    fs::create_dir(dir.path().join("alpha")).unwrap();
+    let invoke = async |project: &str, args: &[&str]| hermes_cli(&s, project, "", args).await;
+    let run = invoke("", &["run", "Old notes"]).await;
+    assert!(run.status.success(), "{run:?}");
+    let project = "project='alpha'";
+    let all = value(invoke(project, &["sessions", "list", "--all-projects"]).await);
+    let old = &all["sessions"][0];
+    assert!(old["project"].is_null());
+    let id = old["session_id"].as_str().unwrap();
+    let before = fs::read(s.session_path(id)).unwrap();
+    for args in [
+        vec!["run", "--session", id, "Continue"],
+        vec!["fork", id],
+        vec!["sessions", "rename", id, "Claimed"],
+    ] {
+        let out = invoke(project, &args).await;
+        assert!(!out.status.success(), "{args:?} {out:?}");
+    }
+    assert_eq!(fs::read(s.session_path(id)).unwrap(), before);
+    let resume = invoke("", &["run", "--session", id, "Continue"]).await;
+    assert!(resume.status.success(), "{resume:?}");
+    let list = value(invoke("", &["sessions", "list"]).await);
+    assert_eq!(list["sessions"][0]["session_id"], id);
+    assert!(list["sessions"][0]["project"].is_null());
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}

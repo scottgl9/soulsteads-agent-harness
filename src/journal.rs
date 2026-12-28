@@ -693,7 +693,7 @@ pub struct SessionStore {
     /// QB1: with `run_command` granted, a journal is only read, repaired or
     /// appended to when the descriptor used has exactly one link.
     single_link: bool,
-    local_project: Option<String>,
+    local_project: Option<catalog::LocalProject>,
 }
 
 /// Small read-only preview for the local session picker.
@@ -1040,7 +1040,9 @@ impl SessionStore {
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
         let project = if id.workspace.is_none() {
-            self.local_project.as_deref()
+            self.local_project
+                .as_ref()
+                .and_then(|project| project.path.to_str())
         } else {
             None
         };

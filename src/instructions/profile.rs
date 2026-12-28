@@ -46,6 +46,31 @@ fn bad(reason: impl std::fmt::Display) -> HarnessError {
     HarnessError::Config(format!("[agent.context] {reason}"))
 }
 
+impl Loaded {
+    /// A local conversation label only. Never use this as a workspace grant.
+    /// The project is relative to the config, unlike a granted workspace.
+    pub fn context_project(&self) -> Result<Option<PathBuf>, HarnessError> {
+        let Some(project) = self
+            .config
+            .agent
+            .context
+            .as_ref()
+            .and_then(|c| c.project.as_ref())
+        else {
+            return Ok(None);
+        };
+        let root = self
+            .config_dir
+            .join(project)
+            .canonicalize()
+            .map_err(|e| bad(format!("cannot resolve project ({e})")))?;
+        if !root.is_dir() || root.to_str().is_none() {
+            return Err(bad("project must resolve to a directory with a UTF-8 path"));
+        }
+        Ok(Some(root))
+    }
+}
+
 impl AgentContext {
     pub(crate) fn validate(&self, config: &Config) -> Result<(), HarnessError> {
         if self.root.as_os_str().is_empty()

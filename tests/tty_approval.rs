@@ -2422,3 +2422,46 @@ async fn tui_manages_project_sessions_without_a_provider_round_trip() {
     assert_eq!(std::fs::read(&journal).unwrap(), original);
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_separates_hermes_projects_even_without_project_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Fir answer"))]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let cfg = dir.path().join("hermes.toml");
+    let home = setup.home();
+    for name in ["profile", "fir", "ivy"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    std::fs::write(dir.path().join("profile/SOUL.md"), "Assistant").unwrap();
+    let select = |project: &str| {
+        let text = format!(
+            "[agent]\nid='tester'\n[agent.context]\nformat='hermes'\nroot='profile'\n\
+             project='{project}'\n[provider]\nmodel='fake-model'\nbase_url='{}'\n",
+            server.url,
+        );
+        std::fs::write(&cfg, text).unwrap();
+    };
+    select("fir");
+    let (_, journal) = seed_tui_session(&cfg, &home, b"Fir notes\n/exit\n");
+    let original = std::fs::read(&journal).unwrap();
+    select("ivy");
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &cfg, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"/sessions\r");
+    assert!(pty.wait_for_rendered("Enter open", 5));
+    assert!(pty.rendered_text().contains("No saved sessions"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/sessions all\r");
+    assert!(pty.wait_for_rendered("Fir notes", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Opened saved session", 5));
+    pty.type_bytes(b"Continue in ivy\r");
+    assert!(pty.wait_for_rendered("another project", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(3));
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
