@@ -3731,7 +3731,12 @@ async fn chat(
         };
         if let Some(ui) = &view {
             ui.set_model(Some(engine.provider.as_ref()), &profile);
-            if let Err(e) = ui.open(&agent, &workspace, session.as_deref()) {
+            let workspace_label = engine
+                .grants
+                .workspace
+                .as_deref()
+                .unwrap_or("No workspace granted");
+            if let Err(e) = ui.open(&agent, workspace_label, session.as_deref()) {
                 if let Some(h) = &host {
                     shutdown_bounded(h).await;
                 }

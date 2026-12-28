@@ -416,6 +416,35 @@ async fn abandoned_pty_fixture_reaps_its_child() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_explains_the_workspace_status_after_a_tool_free_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Chat without tools."))]).await;
+    let mut profile = Setup::new(dir.path(), &server.url);
+    profile.tools = &[];
+    let pty = open_pty();
+    let child = spawn_terminal(
+        &pty,
+        &profile.config_path(),
+        &profile.home(),
+        true,
+        true,
+        true,
+    );
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"hello\r");
+    assert!(pty.wait_for_rendered("Chat without tools.", 5));
+    assert!(pty.wait_for_rendered("No workspace granted", 3));
+    pty.resize(42, 14);
+    assert!(pty.wait_for_rendered("Ctrl-F find", 3));
+    assert!(pty.rendered_text().contains("No workspace granted"));
+    pty.resize(108, 30);
+    assert!(pty.wait_for_rendered("F8 storage", 3));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_escape_cancels_active_work_and_keeps_an_unsent_draft() {
     let directory = tempfile::tempdir().unwrap();
     let server = start(vec![

@@ -1191,8 +1191,11 @@ impl State {
                 );
             }
             frame.render_widget(&self.editor, composer);
-            let hints =
-                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · /help";
+            let hints = if footer.width >= 98 {
+                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · F8 storage · /help"
+            } else {
+                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · /help"
+            };
             let footer_text = if working && compact {
                 "Esc cancel · Enter queue".into()
             } else if working {
