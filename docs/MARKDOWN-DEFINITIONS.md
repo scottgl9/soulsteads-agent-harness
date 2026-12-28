@@ -317,6 +317,13 @@ Choose one binding per gate. Both forms compare the original answer exactly,
 including every space and line break. Changing the expected bytes on resume
 invalidates the previous approval.
 
+For a one-word gate, state the output format in the step. A reply of
+`HOLD` followed by an explanation fails an exact `HOLD` check. For example,
+try “Return exactly HOLD if a result is missing, otherwise exactly READY.
+Use one plain word with no formatting, explanation or next steps.” Check
+that the role instructions also permit a short reply. Review and inspect
+the changed route before using its new digest.
+
 The Harness checks the entire 1–32-step route and pin before opening worker state or contacting the provider. Each step gets a fresh ordinary session. Its only task input is its own admitted Markdown body; the entry body, later step, prior reply, and CLI expectations are not inserted. The role's normal system instructions still apply. The command refuses configurations with tools, workspace, MCP/plugins, skills, goals, delegation, an enabled `before_stop` hook, trusted launch, A2A or other effect-bearing options. It never strips a grant to make a config fit. All turns share one `[limits].deadline_secs` budget. SIGINT and SIGTERM cancel through the engine; the command waits for the active turn's normal cleanup. No steering, retries, scheduling, or A2A dispatch are provided. Resumption is opt-in as described below.
 
 A reply gate compares the finished tool-free reply byte for byte, without trimming. Every step still needs one complete, nonblank model reply, even if all its gates verify artifacts. Every gate on a step must pass before the next step starts.
@@ -338,6 +345,66 @@ Use `--expect-artifact GATE=PATH=SHA256` once per artifact gate, and set one exp
 The Harness reads and rechecks the file when its gate is evaluated, after the step's model turn. It requires a regular, single-link file of at most 16 KiB, with no symlinks in its path. Missing, unsafe, changed-during-read, or different bytes fail the gate, even if the model says it passed. Reusing an artifact gate on another step causes another check. An artifact match proves only that the named local file had the pinned bytes when checked. It does not prove who produced it, how fresh it was, what its contents mean, or that a reported operation succeeded.
 
 The JSON report includes the attempted step/session/run IDs and gate statuses. `verification` distinguishes `reply_contract_only`, `local_artifact_contract_only`, and `reply_and_local_artifact_contracts`. Artifact bytes, paths, and expected digests are not sent to the model or included in the report. A run without `--run-id` has no workflow journal.
+
+### Require a successful check as well as its log
+
+A failed test can produce a perfectly valid log. To require a passing
+result, run the check outside the workflow and have a trusted process
+write a separate receipt only on success. Use a fresh directory for each
+attempt and include the log digest in the receipt. The worker needs no
+access to either file.
+
+The [role check example](../examples/workflows/role-check/run.py) runs
+`teammates inspect` on a temporary copy of the example reviewer. Its
+[two-step workflow](../examples/workflows/role-check/WORKFLOW.yaml) checks
+`inspection_log` at both steps. The last step also requires `role_accepted`.
+The script pins the route and both files. It creates the receipt only if
+inspection exits zero and the returned digest matches the role copy.
+Even a model reply of `READY` cannot supply a missing receipt.
+
+Save a tool-free worker as `reviewer.toml`. Use your own Chat Completions
+URL and model ID. If the server requires a key, add `api_key_env` under
+`[provider]` as described in the [setup guide](START-HERE.md).
+
+```toml
+[agent]
+id = "reviewer"
+
+[provider]
+base_url = "http://127.0.0.1:8000/v1"
+model = "your-model-id"
+
+[grants]
+tools = []
+```
+
+From the repository root, try both cases with Python 3 and a current
+source build of Harness on PATH. Each invocation makes two model requests
+and removes its temporary files and sessions on exit. The second command
+intentionally returns exit code 1.
+
+```sh
+python3 examples/workflows/role-check/run.py --config ./reviewer.toml
+python3 examples/workflows/role-check/run.py --config ./reviewer.toml --invalid
+```
+
+| Role copy | Both log checks | Receipt | Workflow |
+| --- | --- | --- | --- |
+| Unchanged | Passed | Passed | `completed` |
+| Unknown field added | Passed | Failed | `failed` with `artifact_unavailable` |
+
+To try both cases without configuring a model, run this test. It starts
+a local fixture that always replies `READY` and verifies both outcomes.
+
+```sh
+python3 -B tests/workflow_role_check.py "$(command -v soulsteads-harness)"
+```
+
+Each passed gate records what was true at that step. Resuming after a
+checkpoint preserves that history. Repeat a gate on the final step if the
+same bytes must still be present then. This checks the file again without
+rerunning the external test. For a fresh result, run the test again and
+start a new workflow with the new evidence.
 
 ### Start, inspect, and resume a durable run
 

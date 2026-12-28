@@ -1,0 +1,13 @@
+version: 1
+title: Check a reviewer definition
+steps:
+  - id: record
+    requires: [inspection_log]
+    instructions: |
+      The operator ran a local role inspection. In one sentence, explain
+      why a matching log digest alone cannot establish success.
+  - id: decide
+    requires: [inspection_log, role_accepted]
+    instructions: |
+      A role must pass an independent inspection. In one sentence,
+      explain who should decide whether to put that role into service.

@@ -73,6 +73,7 @@ jobs:
         run: |
           cargo +"$RUST_TOOLCHAIN" fmt --all -- --check
           cargo +"$RUST_TOOLCHAIN" test --locked --jobs 2 -- --test-threads=1
+          python3 -B tests/workflow_role_check.py target/debug/soulsteads-harness
       - name: Report test build disk usage on failure
         if: failure()
         run: |
