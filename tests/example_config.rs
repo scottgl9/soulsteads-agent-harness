@@ -32,7 +32,10 @@ fn the_example_config_loads_and_matches_documented_defaults() {
     assert_eq!(c.limits.mcp_call_timeout_secs, def.mcp_call_timeout_secs);
     // every optional section is present and spelled out, in its safe state
     assert_eq!(c.acp.client_mcp_servers, ClientMcpMode::Deny);
-    assert_eq!(c.skills.roots, vec![std::path::PathBuf::from("skills")]);
+    assert_eq!(
+        c.skills.roots,
+        [soulsteads_harness::config::SkillRoot::Path("skills".into())]
+    );
     assert!(!c.a2a.enabled, "the example must not enable the listener");
     assert_eq!(c.a2a.bind, "127.0.0.1:8470");
     assert_eq!(c.a2a.max_contexts, 1000);

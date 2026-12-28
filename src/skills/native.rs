@@ -1,7 +1,6 @@
 //! Read-only local adapters. Metadata can filter a skill out of the catalog
 //! but cannot install a package, inject environment variables or grant tools.
 use super::{bad, Fm, PErr, HERMES_ANNOTATIONS, KNOWN_FIELDS};
-use crate::config::SkillsConfig;
 use crate::markdown_definitions::front_matter::{parse_yaml, Mapping, Node};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -261,8 +260,13 @@ impl Availability {
     }
 }
 
-pub(super) fn parse(raw: &str, dir: &str, config: &SkillsConfig) -> Result<Fm, PErr> {
-    let fields = if config.format == SkillFormat::OpenClaw {
+pub(super) fn parse(
+    raw: &str,
+    dir: &str,
+    format: SkillFormat,
+    available: &Availability,
+) -> Result<Fm, PErr> {
+    let fields = if format == SkillFormat::OpenClaw {
         super::openclaw_metadata::parse(raw)
     } else {
         parse_yaml(raw)
@@ -270,7 +274,7 @@ pub(super) fn parse(raw: &str, dir: &str, config: &SkillsConfig) -> Result<Fm, P
     .map_err(|_| {
         bad("expected one YAML mapping without duplicates, anchors, aliases, tags or merge keys")
     })?;
-    let supported = |key: &str| match config.format {
+    let supported = |key: &str| match format {
         SkillFormat::OpenClaw => OPENCLAW.contains(&key),
         SkillFormat::Hermes => HERMES_ANNOTATIONS.contains(&key) || HERMES.contains(&key),
         SkillFormat::Portable => false,
@@ -286,9 +290,9 @@ pub(super) fn parse(raw: &str, dir: &str, config: &SkillsConfig) -> Result<Fm, P
     }
     let empty = Mapping::new();
     let meta = mapping(&fields, "metadata", &empty)?;
-    let (user_invocable, model_invocable) = match config.format {
-        SkillFormat::OpenClaw => config.available.openclaw(&fields, meta)?,
-        SkillFormat::Hermes => config.available.hermes(&fields, meta)?,
+    let (user_invocable, model_invocable) = match format {
+        SkillFormat::OpenClaw => available.openclaw(&fields, meta)?,
+        SkillFormat::Hermes => available.hermes(&fields, meta)?,
         SkillFormat::Portable => unreachable!("portable frontmatter has a separate parser"),
     };
     if !user_invocable && !model_invocable {
@@ -300,7 +304,7 @@ pub(super) fn parse(raw: &str, dir: &str, config: &SkillsConfig) -> Result<Fm, P
     let mut metadata = BTreeMap::new();
     for (key, value) in meta {
         if matches!(
-            (config.format, key.as_str()),
+            (format, key.as_str()),
             (SkillFormat::OpenClaw, "openclaw") | (SkillFormat::Hermes, "hermes")
         ) {
             continue;

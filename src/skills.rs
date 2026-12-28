@@ -494,25 +494,26 @@ fn valid_name(n: &str) -> bool {
 fn parse_skill_md(
     bytes: &[u8],
     dir_name: &str,
-    config: &crate::config::SkillsConfig,
+    format: SkillFormat,
+    available: &Availability,
 ) -> Result<Fm, PErr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ("invalid_utf8", "SKILL.md is not valid UTF-8".to_string()))?;
-    let text = if config.format == SkillFormat::Portable {
+    let text = if format == SkillFormat::Portable {
         text
     } else {
         text.trim_start_matches('\u{feff}')
     };
     let (fm_text, _body) = split_frontmatter(text)?;
-    let fm = match config.format {
+    let fm = match format {
         SkillFormat::Portable => parse_frontmatter(&fm_text)?,
-        _ => native::parse(&fm_text, dir_name, config)?,
+        _ => native::parse(&fm_text, dir_name, format, available)?,
     };
     let name = fm.name.as_deref().ok_or((
         "missing_field",
         "required field `name` is missing".to_string(),
     ))?;
-    if config.format == SkillFormat::Hermes {
+    if format == SkillFormat::Hermes {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -549,7 +550,7 @@ fn parse_skill_md(
         }
     }
     // Native workspace names can differ from the on-disk package leaf.
-    if config.format == SkillFormat::Portable && name != dir_name {
+    if format == SkillFormat::Portable && name != dir_name {
         return Err((
             "name_mismatch",
             format!("name `{name}` must equal the skill directory name `{dir_name}`"),
@@ -571,7 +572,12 @@ pub fn discover(roots: &[PathBuf], limits: &Limits) -> SkillSet {
 /// needed); any with more than one link is recorded in `hard_linked`, and any
 /// existing path that cannot be verified in `unverifiable` (fail closed).
 pub fn discover_with(roots: &[PathBuf], limits: &Limits, require_single_link: bool) -> SkillSet {
-    discover_configured(roots, limits, require_single_link, &Default::default())
+    discover_roots(
+        roots.iter().map(|root| (root, SkillFormat::Portable)),
+        limits,
+        require_single_link,
+        &Availability::default(),
+    )
 }
 
 pub(crate) fn discover_configured(
@@ -579,13 +585,53 @@ pub(crate) fn discover_configured(
     limits: &Limits,
     require_single_link: bool,
     config: &crate::config::SkillsConfig,
+) -> Result<SkillSet, crate::HarnessError> {
+    if roots.len() != config.roots.len() {
+        return Err(crate::HarnessError::Config(
+            "missing skill root format".into(),
+        ));
+    }
+    let formats = config.root_formats();
+    if formats.windows(2).any(|pair| pair[0] != pair[1]) {
+        // A second root must not make the same package eligible under a
+        // different parser. Include aliases and nested category directories.
+        let paths: Vec<_> = roots.iter().map(|p| canonical_or_projected(p)).collect();
+        let by_path: BTreeMap<_, _> = paths
+            .iter()
+            .map(PathBuf::as_path)
+            .zip(formats.iter().copied())
+            .collect();
+        for (path, format) in paths.iter().zip(formats.iter().copied()) {
+            if path
+                .ancestors()
+                .any(|p| by_path.get(p).is_some_and(|other| *other != format))
+            {
+                return Err(crate::HarnessError::Config(
+                    "overlapping skills roots cannot use different formats".into(),
+                ));
+            }
+        }
+    }
+    Ok(discover_roots(
+        roots.iter().zip(formats),
+        limits,
+        require_single_link,
+        &config.available,
+    ))
+}
+
+fn discover_roots<'a>(
+    roots: impl IntoIterator<Item = (&'a PathBuf, SkillFormat)>,
+    limits: &Limits,
+    require_single_link: bool,
+    available: &Availability,
 ) -> SkillSet {
     let mut set = SkillSet {
         require_single_link,
         ..Default::default()
     };
     let mut catalog_bytes = 0usize;
-    for root in roots {
+    for (root, format) in roots {
         let base = match crate::beneath::Dir::open_base(root) {
             Ok(base) => base,
             Err(e) => {
@@ -593,7 +639,7 @@ pub(crate) fn discover_configured(
                 continue;
             }
         };
-        for rel in package_paths(root, &base, limits, config.format, &mut set) {
+        for rel in package_paths(root, &base, limits, format, &mut set) {
             let dir = root.join(&rel);
             let (Some(dir_name), Some(leaf)) =
                 (rel.to_str(), rel.file_name().and_then(|n| n.to_str()))
@@ -616,7 +662,7 @@ pub(crate) fn discover_configured(
                 &base,
                 dir_name,
                 limits.skills_max_skill_md_bytes,
-                require_single_link || config.format != SkillFormat::Portable,
+                require_single_link || format != SkillFormat::Portable,
             ) {
                 Ok(bytes) => bytes,
                 Err(
@@ -634,7 +680,7 @@ pub(crate) fn discover_configured(
                     continue;
                 }
             };
-            match parse_skill_md(&bytes, leaf, config) {
+            match parse_skill_md(&bytes, leaf, format, available) {
                 Err((code, message)) => set.diag(&dir, code, message),
                 Ok(fm) => {
                     let name = fm.name.clone().unwrap_or_default();
@@ -685,7 +731,7 @@ pub(crate) fn discover_configured(
                         root: root.clone(),
                         dir,
                         dir_name: dir_name.into(),
-                        format: config.format,
+                        format,
                         user_invocable: fm.user_invocable,
                         model_invocable: fm.model_invocable,
                         skill_md_sha256: crate::instructions::sha256_hex(&bytes),
@@ -1467,17 +1513,16 @@ impl Tool for SkillRead {
         "Read a file bundled with an available skill (read-only; scripts are never executed)."
     }
     fn parameters(&self) -> Value {
-        let path = if self.set.has_hermes() {
-            "Path relative to the skill directory or an expanded absolute HERMES_SKILL_DIR path for that skill."
-        } else if self
+        let openclaw = self
             .set
             .skills
             .iter()
-            .any(|s| s.format == SkillFormat::OpenClaw)
-        {
-            "Path relative to the skill directory, such as references/guide.md. An absolute OpenClaw baseDir path in the skill body can be used verbatim."
-        } else {
-            "Path relative to the skill directory"
+            .any(|s| s.format == SkillFormat::OpenClaw);
+        let path = match (self.set.has_hermes(), openclaw) {
+            (true, true) => "Path relative to the selected skill directory, or that skill's expanded absolute HERMES_SKILL_DIR or OpenClaw baseDir path.",
+            (true, false) => "Path relative to the skill directory or an expanded absolute HERMES_SKILL_DIR path for that skill.",
+            (false, true) => "Path relative to the skill directory, such as references/guide.md. An absolute OpenClaw baseDir path in the skill body can be used verbatim.",
+            (false, false) => "Path relative to the skill directory",
         };
         json!({"type":"object","properties":{"skill":{"type":"string"},"path":{"type":"string","description":path}},"required":["skill","path"],"additionalProperties":false})
     }

@@ -768,6 +768,7 @@ custom CA files, use an operator-managed `[[mcp_servers]]` entry instead.
 
 Set `[skills] roots` to explicit local directories. To read existing grouped
 libraries directly, choose `format = "openclaw"` or `format = "hermes"`.
+For mixed libraries, each root can specify its own `path` and `format`.
 See [native skill libraries](NATIVE-SKILLS.md) for configuration, package
 filters and invocation rules.
 

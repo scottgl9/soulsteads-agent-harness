@@ -716,6 +716,25 @@ impl A2aPeerConfig {
     }
 }
 
+/// A string inherits the agent's format. A table always selects exactly one.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SkillRoot {
+    Path(PathBuf),
+    Library {
+        path: PathBuf,
+        format: crate::skills::SkillFormat,
+    },
+}
+
+impl AsRef<Path> for SkillRoot {
+    fn as_ref(&self) -> &Path {
+        match self {
+            Self::Path(path) | Self::Library { path, .. } => path,
+        }
+    }
+}
+
 /// Agent Skills. Skills are untrusted procedural context and grant nothing.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -723,7 +742,7 @@ pub struct SkillsConfig {
     /// Explicit skill roots for THIS agent (relative to the config file's
     /// directory). Native formats also support bounded category directories.
     #[serde(default)]
-    pub roots: Vec<PathBuf>,
+    pub roots: Vec<SkillRoot>,
     #[serde(default)]
     pub format: crate::skills::SkillFormat,
     /// Operator declarations for native offer-time requirements. Only
@@ -740,6 +759,26 @@ pub struct SkillsConfig {
 
 fn allow_mode() -> crate::policy::ApprovalMode {
     crate::policy::ApprovalMode::Allow
+}
+
+impl SkillsConfig {
+    /// Preserve exactly the same order for path checks, discovery and reporting.
+    pub(crate) fn paths(&self, config_dir: &Path) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .map(|root| config_dir.join(root))
+            .collect()
+    }
+
+    pub fn root_formats(&self) -> Vec<crate::skills::SkillFormat> {
+        self.roots
+            .iter()
+            .map(|root| match root {
+                SkillRoot::Path(_) => self.format,
+                SkillRoot::Library { format, .. } => *format,
+            })
+            .collect()
+    }
 }
 
 impl Default for SkillsConfig {
@@ -1566,6 +1605,13 @@ impl Config {
         self.provider.kind()?;
         if let Some(context) = &self.agent.context {
             context.validate(self)?;
+        }
+        if self.skills.roots.iter().any(
+            |root| matches!(root, SkillRoot::Library { path, .. } if path.as_os_str().is_empty()),
+        ) {
+            return Err(HarnessError::Config(
+                "skills root path must not be empty".into(),
+            ));
         }
         if let Some(goal) = &self.goal {
             goal.validate()?;

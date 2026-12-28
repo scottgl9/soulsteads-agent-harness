@@ -3,7 +3,7 @@
 **[Agent Harness](../README.md) / [Guides](guide.md)**
 
 In a source build with `skills.format`, point Harness at an existing skill
-library. Each agent chooses its format and search order. No conversion or
+library. Each agent chooses the libraries and their order. No conversion or
 installation is required. A skill adds untrusted instructions and read-only
 access to its package. All other tool grants and approvals still come from
 the Harness config.
@@ -38,9 +38,34 @@ workshop, project or bundled roots explicitly. Harness does not expand
 Only choose roots you intend to share with this agent. File access is
 separate from [profile loading and private memory](AGENT-CONTEXT.md).
 
-Without a format, the existing `portable` parser and immediate-directory
-discovery remain in effect. Skills over MCP always use the portable
-frontmatter checks.
+### Use several formats in one conversation
+
+Give each library its own `path` and `format` in the same ordered array.
+For example, a reviewer can use a Hermes meeting skill to extract actions
+and an OpenClaw skill to check dashboard instructions in the same session.
+
+```toml
+[skills]
+roots = [
+  { path = "/home/alex/.hermes/skills", format = "hermes" },
+  { path = "/home/alex/.openclaw/workspace/skills", format = "openclaw" },
+  "shared/skills",
+]
+```
+
+A string path uses `skills.format`, which defaults to `portable`. In this
+example `shared/skills` uses the portable parser and immediate-directory
+discovery. A table requires both `path` and `format`. Use `portable`,
+`openclaw` or `hermes`. Harness applies one parser to each directory.
+It rejects overlapping roots with different formats, including nested
+directories and aliases of the same directory. Skills over MCP always use
+the portable frontmatter checks.
+
+The first eligible package of each name wins. All roots share the skill
+count, catalog byte limit, availability declarations and approval policy.
+The directory entry limit applies to each root. If reordering libraries
+changes the selected native package, review the changed grants before
+continuing a saved conversation.
 
 ## Inspect and use skills
 
@@ -52,7 +77,9 @@ soulsteads-harness --config agent.toml --home ./private-state chat
 For a native format, inspect `protocols.agent_skills.packages` for the
 relative package paths and the user and model invocation flags. Check
 `protocols.agent_skills.diagnostics` for skipped packages. These fields
-describe the local selection and contain no package bodies.
+describe the local selection and contain no package bodies. Mixed
+libraries report `format = "mixed"`, `root_formats` in search order and
+the selected `format` on each package.
 
 In chat, use `/skill meeting-action-items Read meeting.md and list the
 decisions with owners and timestamps.` Give the agent a separate workspace

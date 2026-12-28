@@ -467,12 +467,7 @@ fn build_engine_from(
     let skill_set: Option<Arc<skills::SkillSet>> = if !cfg.skills.roots.is_empty()
         && cfg.skills.approval != policy::ApprovalMode::Deny
     {
-        let roots: Vec<PathBuf> = cfg
-            .skills
-            .roots
-            .iter()
-            .map(|r| loaded.config_dir.join(r))
-            .collect();
+        let roots = cfg.skills.paths(&loaded.config_dir);
         // Fail closed: the built-in write tools must not be able to reach
         // skill files (canonicalized comparison, both directions, against
         // the operator's workspace grant AND the effective workspace).
@@ -485,7 +480,7 @@ fn build_engine_from(
         }
         skills::refuse_overlap(&roots, &reach)?;
         let set =
-            skills::discover_configured(&roots, &cfg.limits, cfg.grants_commands(), &cfg.skills);
+            skills::discover_configured(&roots, &cfg.limits, cfg.grants_commands(), &cfg.skills)?;
         skill_admission(&set)?;
         Some(Arc::new(set))
     } else {
@@ -822,13 +817,7 @@ pub fn check_workspace_edit_authority(
     // Standalone preview and apply do not build the engine, so recheck
     // active skill roots even if the user presents an older edit receipt.
     if loaded.config.skills.approval != policy::ApprovalMode::Deny {
-        let roots: Vec<_> = loaded
-            .config
-            .skills
-            .roots
-            .iter()
-            .map(|root| loaded.config_dir.join(root))
-            .collect();
+        let roots = loaded.config.skills.paths(&loaded.config_dir);
         let reach: Vec<_> = std::iter::once(workspace)
             .chain(loaded.config.grants.workspace.as_deref())
             .collect();
@@ -856,12 +845,7 @@ fn check_read_batch_authority(
     // engine, including the original grant when the selection is narrower.
     let cfg = &loaded.config;
     if !cfg.skills.roots.is_empty() && cfg.skills.approval != policy::ApprovalMode::Deny {
-        let roots: Vec<_> = cfg
-            .skills
-            .roots
-            .iter()
-            .map(|r| loaded.config_dir.join(r))
-            .collect();
+        let roots = cfg.skills.paths(&loaded.config_dir);
         let grant = cfg.grants.workspace.as_deref().unwrap_or(workspace);
         skills::refuse_overlap(&roots, &[grant, workspace])?;
     }
@@ -945,12 +929,7 @@ pub fn check_command_authority(
         }
     }
     let mut dirs: Vec<(String, &Path)> = vec![("the harness home (--home)".into(), home)];
-    let skill_roots: Vec<PathBuf> = cfg
-        .skills
-        .roots
-        .iter()
-        .map(|r| loaded.config_dir.join(r))
-        .collect();
+    let skill_roots = cfg.skills.paths(&loaded.config_dir);
     for r in &skill_roots {
         dirs.push((format!("skills root {}", r.display()), r));
     }
@@ -1022,7 +1001,7 @@ pub fn check_command_authority(
             &cfg.limits,
             true,
             &cfg.skills,
-        ))?;
+        )?)?;
     }
     for (wname, w) in &roots {
         for (what, d) in &dirs {

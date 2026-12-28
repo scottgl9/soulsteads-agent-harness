@@ -3149,14 +3149,29 @@ async fn main() -> ExitCode {
                     }
                 }});
                 let before_tool = loaded.config.hooks.before_tool;
+                let formats = loaded.config.skills.root_formats();
                 if let Some(set) = e.skills.as_ref().filter(|_| {
-                    loaded.config.skills.format != soulsteads_harness::skills::SkillFormat::Portable
+                    formats
+                        .iter()
+                        .any(|format| *format != soulsteads_harness::skills::SkillFormat::Portable)
                 }) {
                     let skills = &mut report["protocols"]["agent_skills"];
-                    skills["format"] = json!(loaded.config.skills.format);
-                    skills["packages"] = json!(set.skills.iter().map(|s| json!({
-                        "name": s.name, "path": s.dir_name, "user_invocable": s.user_invocable, "model_invocable": s.model_invocable
-                    })).collect::<Vec<_>>());
+                    let mixed = formats.windows(2).any(|pair| pair[0] != pair[1]);
+                    if mixed {
+                        skills["format"] = json!("mixed");
+                        skills["root_formats"] = json!(formats);
+                    } else {
+                        skills["format"] = json!(formats[0]);
+                    }
+                    skills["packages"] = json!(set.skills.iter().map(|s| {
+                        let mut package = json!({
+                            "name": s.name, "path": s.dir_name, "user_invocable": s.user_invocable, "model_invocable": s.model_invocable
+                        });
+                        if mixed {
+                            package["format"] = json!(s.format);
+                        }
+                        package
+                    }).collect::<Vec<_>>());
                     skills["diagnostics"] = json!(set.diagnostics);
                 }
                 if before_tool.is_configured() {
