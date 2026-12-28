@@ -24,6 +24,35 @@ use soulsteads_harness::{
     RunRequest, RunStatus,
 };
 mod chat_input;
+#[rustfmt::skip]
+#[path = "../vendor/soulsteads-platform/config_cli.rs"]
+#[allow(dead_code)]
+mod config_cli;
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "../vendor/soulsteads-platform/config_postgres.rs"]
+mod config_postgres;
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "../vendor/soulsteads-platform/config_sqlite.rs"]
+mod config_sqlite;
+#[rustfmt::skip]
+#[allow(unused_imports)]
+#[path = "../vendor/soulsteads-platform/config_store.rs"]
+mod config_store;
+#[rustfmt::skip]
+#[path = "../vendor/soulsteads-platform/database.rs"]
+#[allow(dead_code)]
+mod database;
+#[rustfmt::skip]
+#[path = "../vendor/soulsteads-platform/product_settings.rs"]
+#[allow(dead_code)]
+mod product_settings;
+mod settings_storage;
+#[rustfmt::skip]
+#[path = "../vendor/soulsteads-platform/strict_json.rs"]
+#[allow(dead_code)]
+mod strict_json;
 mod terminal_config;
 mod terminal_ui;
 use std::io::Read;
@@ -193,6 +222,11 @@ enum WorkspaceCheckpointCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Configure terminal display preferences or review their storage.
+    Settings {
+        #[command(subcommand)]
+        cmd: settings_storage::Command,
+    },
     /// Checkpoint explicitly selected local file contents, or preview a restore.
     WorkspaceCheckpoint {
         #[command(subcommand)]
@@ -979,6 +1013,18 @@ async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), Harnes
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = cli.home.clone().unwrap_or_else(|| default_home(cli.system));
+    if let Cmd::Settings { cmd } = &cli.cmd {
+        return match settings_storage::execute(&home, cmd).await {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Harness settings: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Cmd::Plugin { cmd } = &cli.cmd {
         use soulsteads_harness::plugins;
         let result = match cmd {
@@ -1229,7 +1275,10 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } | Cmd::WorkspaceCheckpoint { .. } | Cmd::McpOauthQualify { .. } => {
+        Cmd::Settings { .. }
+        | Cmd::Plugin { .. }
+        | Cmd::WorkspaceCheckpoint { .. }
+        | Cmd::McpOauthQualify { .. } => {
             unreachable!("handled without an agent config")
         }
         Cmd::ApprovalShadow { session, run_id } => {
@@ -2862,6 +2911,7 @@ const CHAT_HELP: &str = r"Chat commands
 
   /config               Set up a new local LLM profile (TUI only)
   /model                Review saved model profiles (TUI only)
+  /storage              Review terminal preferences storage (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /sessions             Browse saved sessions (TUI only)
@@ -3009,6 +3059,54 @@ fn is_model_navigation(command: &str) -> bool {
     matches!(command, "/model" | "/profiles") || command.starts_with("\0profile:")
 }
 
+async fn review_chat_storage(
+    ui: &terminal_ui::View,
+    home: &std::path::Path,
+    operation: &str,
+    ctl: &std::sync::Mutex<ChatCtl>,
+    wake: &CancellationToken,
+) {
+    let operation = operation.trim();
+    if operation.is_empty() {
+        let message = settings_storage::summary(home)
+            .await
+            .unwrap_or_else(|error| error.to_string());
+        ui.show_storage_menu(message);
+        return;
+    }
+    if !matches!(
+        operation,
+        "sqlite" | "postgres" | "sync" | "pull" | "publish"
+    ) {
+        ui.notice("Use /storage, /storage sqlite, /storage postgres, /storage sync, /storage pull or /storage publish.".into());
+        return;
+    }
+    ctl.lock().unwrap().storage_review = true;
+    ui.close();
+    let result = settings_storage::terminal_review(home, operation, wake).await;
+    ctl.lock().unwrap().storage_review = false;
+    if wake.is_cancelled() {
+        return;
+    }
+    if let Err(error) = ui.reopen() {
+        eprintln!("Could not reopen the terminal: {error}");
+        wake.cancel();
+        return;
+    }
+    if !result.is_ok_and(|status| status.success()) {
+        ui.notice("Settings review ended without a confirmed save. Use F8 or /storage to check the current storage.".into());
+        return;
+    }
+    if let Ok(display) = settings_storage::display(home) {
+        ui.set_display(display);
+    }
+    ui.notice(
+        settings_storage::summary(home)
+            .await
+            .unwrap_or_else(|error| error.to_string()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat(
     mut loaded: soulsteads_harness::config::Loaded,
@@ -3031,6 +3129,14 @@ async fn chat(
         );
     }
     let view = tui.then(terminal_ui::View::new);
+    if let Some(ui) = &view {
+        match settings_storage::display(&home) {
+            Ok(display) => ui.set_display(display),
+            Err(error) => ui.notice(format!(
+                "Using default terminal display preferences. {error}"
+            )),
+        }
+    }
     macro_rules! notice {
         ($($arg:tt)*) => {
             if let Some(ui) = &view { ui.notice(format!($($arg)*)); } else { eprintln!($($arg)*); }
@@ -3082,6 +3188,10 @@ async fn chat(
             };
             let mut c = ctl2.lock().unwrap();
             if c.terminating.is_some() {
+                continue;
+            }
+            if c.storage_review && !is_term {
+                // The review child receives the terminal interrupt directly.
                 continue;
             }
             match (&c.current, is_term) {
@@ -3192,7 +3302,8 @@ async fn chat(
             }
             if first_run {
                 ui.notice(
-                    "First profile: no tools, workspace grants or MCP servers will be enabled.".into(),
+                    "First profile: no tools, workspace grants or MCP servers will be enabled."
+                        .into(),
                 );
             }
             loop {
@@ -3222,6 +3333,10 @@ async fn chat(
                 let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
                 if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                     ui.notice("Finish with /config save or /config cancel first.".into());
+                    continue;
+                }
+                if command == "/storage" {
+                    review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
                     continue;
                 }
                 if is_model_navigation(command) {
@@ -3447,6 +3562,14 @@ async fn chat(
                 notice!("Finish with /config save or /config cancel first.");
                 continue;
             }
+            if command == "/storage" {
+                if let Some(ui) = &view {
+                    review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
+                } else {
+                    notice!("Use settings storage or chat --tui to review terminal preferences storage.");
+                }
+                continue;
+            }
             if is_model_navigation(command) {
                 if let Some(ui) = &view {
                     if let Some(choice) = select_chat_profile(
@@ -3577,7 +3700,8 @@ async fn chat(
                     continue;
                 }
                 "/skill" => {
-                    let Some((name, prompt)) = arguments.trim_start().split_once(char::is_whitespace)
+                    let Some((name, prompt)) =
+                        arguments.trim_start().split_once(char::is_whitespace)
                     else {
                         notice!("usage: /skill <name> <task>");
                         last_status = RunStatus::Failed;
@@ -3775,4 +3899,5 @@ async fn shutdown_bounded(h: &soulsteads_harness::mcp::McpHost) {
 struct ChatCtl {
     current: Option<CancellationToken>,
     terminating: Option<i32>,
+    storage_review: bool,
 }

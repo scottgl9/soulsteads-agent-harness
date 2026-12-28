@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fresh trusted source checkout only. Exact canonical preflight.
-PLATFORM_COMMIT=ea2e08ec4a86508fa34d7a32b639c0ee8504b59a
-PLATFORM_MANIFEST_SHA256=31fabbb6a6fdf8706dd166fff7be455f5b94bb0685a5d6512a2b9ba6cd063fcd
+PLATFORM_COMMIT=2fee52a7b713067aeeb46e6f8d31295a3107545a
+PLATFORM_MANIFEST_SHA256=4c693d2a7cdb2db0d9e1dbdfac3fbdaaf59009b89ef8e58b5a590797b7c73483
 set -euo pipefail
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
@@ -24,6 +24,13 @@ git -c submodule.recurse=false -c credential.helper= submodule update --init --c
 python3 -B platform/tooling/component_bundle.py verify-consumer \
   --consumer . --bundle vendor/soulsteads-platform \
   --commit "$PLATFORM_COMMIT" --component python-release --component rust-sse-framing \
+  --component rust-strict-json \
+  --component rust-database \
+  --component rust-config-store \
+  --component rust-config-cli \
+  --component rust-config-sqlite \
+  --component rust-config-postgres \
+  --component rust-product-settings \
   --manifest-sha256 "$PLATFORM_MANIFEST_SHA256"
 # The product distributes identical Apache terms once, at the root.
 # The Platform source's project attribution is in the root NOTICE.

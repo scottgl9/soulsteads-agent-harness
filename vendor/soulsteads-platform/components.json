@@ -6,14 +6,56 @@
       "sha256": "94167973b49de7e6d383ad2b15b32dca9109d2d417ea67bbbec956c2e2a4f0f1",
       "source": "tooling/platform_release.py"
     },
+    "rust-config-cli": {
+      "bytes": 16377,
+      "file": "config_cli.rs",
+      "sha256": "159406ecaf5aff6f2d01b70e24bdf871ace9e42b2dcefb6ec8d2284103599a05",
+      "source": "crates/platform-config-store/src/config_cli.rs"
+    },
+    "rust-config-postgres": {
+      "bytes": 21615,
+      "file": "config_postgres.rs",
+      "sha256": "8808dc376a65f37736f1a84f3df84e633f3f14dfa5ec2538f797c6215574182c",
+      "source": "crates/platform-config-store/src/config_postgres.rs"
+    },
+    "rust-config-sqlite": {
+      "bytes": 15328,
+      "file": "config_sqlite.rs",
+      "sha256": "a8036b6806ecca6c3a2fb3a1875dac5351a60d4ffdc8d8535ddab8fad68aa911",
+      "source": "crates/platform-config-store/src/config_sqlite.rs"
+    },
+    "rust-config-store": {
+      "bytes": 20867,
+      "file": "config_store.rs",
+      "sha256": "59b65333be29c6e0b33d71e3f26ae73411f298b4b7cfcb0ff554dd9ddc571ef5",
+      "source": "crates/platform-config-store/src/config_store.rs"
+    },
+    "rust-database": {
+      "bytes": 4553,
+      "file": "database.rs",
+      "sha256": "d56bee0dcdafda7488ba37aa8b12ce47ea02ed6f7fb48053da261fcde896f492",
+      "source": "crates/platform-config-store/src/database.rs"
+    },
+    "rust-product-settings": {
+      "bytes": 8707,
+      "file": "product_settings.rs",
+      "sha256": "450a0c3a62ed2beddbb88571b5da87aba621e0c30d537dfd27979ad604b7e1a7",
+      "source": "crates/platform-config/src/product_settings.rs"
+    },
     "rust-sse-framing": {
       "bytes": 4075,
       "file": "sse_framing.rs",
       "sha256": "e18efa587fc89dd03c7821493d0bb50261f53fb7a05d546e08179b876b9f1eca",
       "source": "crates/platform-core/src/sse_framing.rs"
+    },
+    "rust-strict-json": {
+      "bytes": 6977,
+      "file": "strict_json.rs",
+      "sha256": "527360dc4f5ec44948994e68b9c6dce62066c716cd9a0c67f186316f0a1acd5a",
+      "source": "crates/platform-config/src/strict_json.rs"
     }
   },
   "repository": "https://github.com/soulsteads/soulsteads-platform",
   "schema_version": 1,
-  "source_commit": "ea2e08ec4a86508fa34d7a32b639c0ee8504b59a"
+  "source_commit": "2fee52a7b713067aeeb46e6f8d31295a3107545a"
 }

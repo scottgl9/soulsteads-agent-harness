@@ -38,7 +38,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "io-util", "io-std", "net"] }
 tokio-util = "0.7"
 toml = "0.8"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 rmcp = { version = "=3.10.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 
 # A2A HTTP and ACP WebSocket listeners. ACP TLS uses the same ring provider.
@@ -55,10 +55,18 @@ jsonschema = { version = "=0.61.2", default-features = false }
 globset = "0.4"
 regex = "1"
 
+rpassword = "7"
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+rustix = { version = "1", features = ["fs", "process"] }
+rustls-pemfile = "2"
+tempfile = "3"
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
+webpki-roots = "1"
+
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 rmcp = { version = "=3.10.0", default-features = false, features = ["client", "server", "macros", "schemars", "elicitation", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest-tls-no-provider"] }
-tempfile = "3"
 # `test-util` is a Tokio feature, not a new crate: MCP deadline tests use its
 # deterministic paused scheduler instead of wall-clock sleeps.
 tokio = { version = "1", features = ["process", "test-util"] }

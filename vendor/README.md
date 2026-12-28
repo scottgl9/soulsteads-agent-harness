@@ -1,7 +1,7 @@
 # Pinned Platform source and generated components
 
-[Platform source commit](https://github.com/soulsteads/soulsteads-platform/tree/ea2e08ec4a86508fa34d7a32b639c0ee8504b59a)
-(`ea2e08ec4a86508fa34d7a32b639c0ee8504b59a`).
+[Platform source commit](https://github.com/soulsteads/soulsteads-platform/tree/2fee52a7b713067aeeb46e6f8d31295a3107545a)
+(`2fee52a7b713067aeeb46e6f8d31295a3107545a`).
 
 The fixed public gitlink is the reviewed source for the following generated
 components. Only the ordinary generated files are consumed by product
@@ -12,11 +12,13 @@ builds and source packages.
   private Harness module. Harness retains its mixed-line ending policy,
   total response budget, BOM handling, decoding, JSON/tool validation,
   terminal callbacks and provider/session authority.
+- The settings, database, CLI, and strict JSON components implement portable terminal preferences and reviewed storage.
+
 Platform and Harness use Apache-2.0. The product's root LICENSE contains
 the identical license terms, and root NOTICE records exact upstream Platform
 attribution once alongside the retained Strands attribution. The source
 verifier compares the canonical terms and attribution, and the offline pins
-cover both root legal files. The Cargo dependency graph is unchanged.
+cover both root legal files. The settings store links the bundled SQLite driver and the verified TLS PostgreSQL driver.
 
 For a **fresh trusted Git checkout only**, check the exact reviewed
 declaration and gitlink before initializing only the Platform submodule.
@@ -44,5 +46,4 @@ with the canonical exporter from that exact public revision, verify the
 new independently reviewed manifest, update the gitlink and pin together
 and retain the canonical Apache terms and Platform attribution once at the root. Do not edit vendored components by
 hand. Product-specific native builds, release/provenance, runtime and
-integration checks remain mandatory. No dependency or registry release
-is added and no product runtime downloads Platform.
+integration checks remain mandatory. The product runtime uses these compiled source snapshots directly.

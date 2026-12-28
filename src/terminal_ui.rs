@@ -77,6 +77,7 @@ struct State {
     model: Option<ModelIdentity>,
     saved_model: Option<ModelIdentity>,
     profile: String,
+    display: crate::settings_storage::Display,
     workspace: String,
     session: String,
     dirty: bool,
@@ -93,6 +94,7 @@ struct State {
     keyboard_visible: bool,
     approval: Option<Approval>,
     sessions: Option<sessions::Picker>,
+    storage_menu: Option<String>,
 }
 #[derive(Default)]
 struct Turn {
@@ -143,6 +145,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "Open a saved session by ID"),
     ("/new", "Start a clean chat with this profile"),
     ("/model", "Review saved model profiles"),
+    ("/storage", "Review terminal preferences storage"),
     ("/stop", "Cancel active work"),
     ("/compact", "Summarize context"),
     ("/skill", "Use a skill"),
@@ -207,6 +210,7 @@ impl View {
             model: None,
             saved_model: None,
             profile: String::new(),
+            display: crate::settings_storage::Display::default(),
             workspace: String::new(),
             session: String::new(),
             dirty: true,
@@ -223,6 +227,7 @@ impl View {
             keyboard_visible: false,
             approval: None,
             sessions: None,
+            storage_menu: None,
         })))
     }
     pub(crate) fn supported() -> bool {
@@ -241,8 +246,16 @@ impl View {
         s.label = safe(label, 200, false);
         s.workspace = safe(workspace, 240, false);
         s.session = session.map_or_else(String::new, |id| safe(id, 80, false));
+        Self::enter(&mut s)
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<()> {
+        Self::enter(&mut self.0.lock().unwrap())
+    }
+
+    fn enter(s: &mut State) -> io::Result<()> {
+        s.dirty = true;
         if s.screen.is_some() {
-            s.dirty = true;
             return Ok(());
         }
         terminal::enable_raw_mode()?;
@@ -300,6 +313,18 @@ impl View {
         let mut s = self.0.lock().unwrap();
         s.model = provider.map(ModelIdentity::from_provider);
         s.profile = safe(profile, 120, false);
+        s.dirty = true;
+    }
+
+    pub(crate) fn set_display(&self, display: crate::settings_storage::Display) {
+        let mut s = self.0.lock().unwrap();
+        s.display = display;
+        s.dirty = true;
+    }
+
+    pub(crate) fn show_storage_menu(&self, message: String) {
+        let mut s = self.0.lock().unwrap();
+        s.storage_menu = Some(safe(&message, 1000, true));
         s.dirty = true;
     }
 
@@ -501,8 +526,33 @@ impl View {
                         interrupt_process();
                     } else if k.code == KeyCode::Esc {
                         s.sessions = None;
+                        s.storage_menu = None;
                     }
                 }
+            }
+            return Ok(None);
+        }
+        if s.storage_menu.is_some() {
+            if let KeyEvent::Key(k) = input {
+                if k.kind != KeyEventKind::Press {
+                    return Ok(None);
+                }
+                if interrupt(k) {
+                    interrupt_process();
+                    return Ok(None);
+                }
+                let action = match k.code {
+                    KeyCode::Esc | KeyCode::F(8) => {
+                        s.storage_menu = None;
+                        return Ok(None);
+                    }
+                    KeyCode::Char('s') => "/storage sqlite",
+                    KeyCode::Char('p') => "/storage postgres",
+                    KeyCode::Char('r') => "/storage sync",
+                    _ => return Ok(None),
+                };
+                s.storage_menu = None;
+                return Ok(Some(action.into()));
             }
             return Ok(None);
         }
@@ -539,6 +589,7 @@ impl View {
                     KeyCode::F(4) => s.move_activity(true),
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::F(7) => return Ok(Some("/model".into())),
+                    KeyCode::F(8) => return Ok(Some("/storage".into())),
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.recall_prompt(false)
                     }
@@ -800,7 +851,7 @@ impl State {
                 self.viewport = None;
                 let hint = if self.approval.is_some() {
                     "Enlarge terminal\nEsc denies this request"
-                } else if self.sessions.is_some() {
+                } else if self.sessions.is_some() || self.storage_menu.is_some() {
                     "Enlarge terminal\nEsc closes the picker"
                 } else {
                     "Enlarge terminal\nCtrl-C to exit"
@@ -885,6 +936,18 @@ impl State {
                 header_lines.push(styled(format!("  {summary}"), AMBER));
             }
             frame.render_widget(Paragraph::new(header_lines), header);
+            if let (None, Some(message)) = (&self.approval, &self.storage_menu) {
+                self.viewport = None;
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "S SQLite · P PostgreSQL\nR Review sync · Esc back\n\n{message}"
+                    ))
+                    .wrap(Wrap { trim: true })
+                    .block(block(" Settings storage ", EDGE)),
+                    body.union(suggestions).union(composer).union(footer),
+                );
+                return;
+            }
             if let (None, Some(picker)) = (&self.approval, self.sessions.as_mut()) {
                 self.viewport = None;
                 picker.render(
@@ -973,9 +1036,13 @@ impl State {
                     lines.push(styled(title, if is_selected { TEAL } else { MUTED }));
                     if is_expanded {
                         lines.extend(t.tools.iter().map(|tool| {
-                            let time = duration_label(
-                                tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
-                            );
+                            let time = if self.display.show_elapsed {
+                                duration_label(
+                                    tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
+                                )
+                            } else {
+                                String::new()
+                            };
                             styled(
                                 format!("    ├─ {}  ·  {}{time}", tool.name, tool.status),
                                 MUTED,
@@ -995,10 +1062,18 @@ impl State {
                         .map(String::as_str)
                         .chain((!t.delta.is_empty()).then_some(t.delta.as_str()))
                     {
-                        lines.extend(markdown::render(text));
+                        if self.display.render_markdown {
+                            lines.extend(markdown::render(text));
+                        } else {
+                            lines.extend(text.lines().map(|line| styled(format!("  {line}"), INK)));
+                        }
                     }
                 }
-                let time = duration_label(t.elapsed.or_else(|| t.started.map(|a| a.elapsed())));
+                let time = if self.display.show_elapsed {
+                    duration_label(t.elapsed.or_else(|| t.started.map(|a| a.elapsed())))
+                } else {
+                    String::new()
+                };
                 lines.push(styled(format!("  ── {}{time} ──", t.status), MUTED));
                 lines.push(Line::default());
             }
@@ -1054,7 +1129,7 @@ impl State {
                 );
             }
             frame.render_widget(&self.editor, composer);
-            let hints = "  Enter send · F2 activity · F3/F4 turn · F6 sessions · F7 models · /help";
+            let hints = "  Enter send · F2 activity · F6 sessions · F7 models · F8 storage · /help";
             let footer_text = if model_mismatch && compact && footer.height > 1 {
                 "Choose the saved model to send\nF6 sessions · F7 models".into()
             } else if model_mismatch {
@@ -1062,7 +1137,7 @@ impl State {
             } else if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nF6 sessions · F7 models".into()
+                "Enter send · Alt+Enter ↵\nF6 sessions · F7 models · F8 storage".into()
             } else if compact {
                 "Enter send · F6/F7 pick".into()
             } else if !self.session.is_empty() && footer.width >= 96 {

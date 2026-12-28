@@ -187,6 +187,38 @@ workspace and approvals. Candidates must match the non-provider
 configuration exactly. Named profile files should have mode 0600.
 Use `/config save` to create a compatible profile alongside the current one.
 
+### Keep or share terminal preferences
+
+Press F8 or enter `/storage` to open **Settings storage**. Choose SQLite
+or PostgreSQL and review the result before typing `yes`. SQLite keeps the
+preferences on this installation. PostgreSQL prompts for a verified TLS
+connection and joins the shared scope if it exists. Use the same database
+and scope on other installations. The terminal returns to your current
+chat and draft after the review.
+
+The standalone commands use the same `--home` as chat and work without an
+agent configuration or a running session:
+
+```bash
+soulsteads-harness settings display --show-elapsed false
+soulsteads-harness settings storage status
+soulsteads-harness settings storage sqlite
+soulsteads-harness settings storage postgres
+soulsteads-harness settings storage sync
+```
+
+Use `--preview` for a terminal preview without an approval prompt, or
+`--json` for scripts. Repeat the same command with `--confirm` and the
+review code to apply that preview. `--profile` reads a private PostgreSQL
+profile file for unattended requests. The dedicated database login is
+`soulsteads_harness_settings_owner`. Use `pull` or `publish` to review
+conflicting changes in a specific direction.
+
+Only Markdown rendering and elapsed time display are shared. Model profiles,
+tool grants, secrets, drafts, and session journals stay on their host. Harness
+reads its local preferences on startup. If PostgreSQL is offline, switch to
+SQLite to retain those preferences and disconnect the local shared binding.
+
 ### Configure an LLM from the terminal
 
 Type `/config` in the native TUI. It displays the current model and endpoint
