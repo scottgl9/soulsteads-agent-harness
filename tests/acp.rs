@@ -1309,6 +1309,159 @@ async fn sessions_per_connection_are_capped_with_a_protocol_error() {
 }
 
 #[tokio::test]
+async fn no_tool_acp_sessions_keep_their_cwd_without_granting_workspace_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("Original answer")),
+        ok(text_body("Child answer")),
+    ])
+    .await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    let cwd = setup.workspace().canonicalize().unwrap();
+    let nested = cwd.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let alias = dir.path().join("workspace-alias");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    let legacy = setup.engine().0.create_session().unwrap();
+    let legacy_header = &journal(&setup, &legacy)[0];
+    assert!(legacy_header["workspace"].is_null());
+    assert!(legacy_header.get("acp_cwd").is_none());
+    // A formerly bound journal that changed grants and was later stripped of
+    // them must not recover its old ACP association from the header.
+    setup.seed_with(
+        "changed-grants",
+        json!({"acp_cwd": cwd}),
+        &[
+            rec(
+                "grants_changed",
+                json!({
+                    "old_workspace": null, "old_tools": [],
+                    "new_workspace": nested, "new_tools": ["read_file"],
+                }),
+            ),
+            rec(
+                "grants_changed",
+                json!({
+                    "old_workspace": nested, "old_tools": ["read_file"],
+                    "new_workspace": null, "new_tools": [],
+                }),
+            ),
+        ],
+    );
+
+    let recorder = Rec::new(Perm::Allow);
+    let ids = Mutex::new(None);
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            init(&client).await;
+            let parent = new_session(&client, &alias).await?;
+            assert_eq!(
+                prompt(&client, &parent, text("Retain this conversation"))
+                    .await?
+                    .stop_reason,
+                s::StopReason::EndTurn
+            );
+            let title = client
+                .send_request(s::SetSessionTitleRequest::new(parent.clone(), "Parent"))
+                .block_task()
+                .await?;
+            assert_eq!(title.title, "Parent");
+            let rejected = client
+                .send_request(s::ForkSessionRequest::new(parent.clone(), nested.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(code(&rejected), -32002, "{rejected:?}");
+            let fork = client
+                .send_request(s::ForkSessionRequest::new(parent.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            let child = fork.session_id.0.to_string();
+            assert_ne!(parent, child);
+            client
+                .send_request(s::SetSessionTitleRequest::new(child.clone(), "Child"))
+                .block_task()
+                .await?;
+            *ids.lock().unwrap() = Some((parent, child));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (parent, child) = ids.into_inner().unwrap().unwrap();
+
+    for id in [&parent, &child] {
+        let header = &journal(&setup, id)[0];
+        assert_eq!(header["acp_cwd"], json!(cwd));
+        assert!(header["workspace"].is_null());
+        assert_eq!(header["tools"], json!([]));
+    }
+
+    client!(recorder)
+        .connect_with(transport(&setup), async |client| {
+            init(&client).await;
+            for filter in [
+                s::ListSessionsRequest::new(),
+                s::ListSessionsRequest::new().cwd(cwd.clone()),
+            ] {
+                let listing = client.send_request(filter).block_task().await?;
+                assert_eq!(listing.sessions.len(), 2);
+                for (id, title) in [(&parent, "Parent"), (&child, "Child")] {
+                    let row = listing
+                        .sessions
+                        .iter()
+                        .find(|row| row.session_id.0.as_ref() == id)
+                        .unwrap();
+                    assert_eq!(row.cwd, cwd);
+                    assert_eq!(row.title.as_deref(), Some(title));
+                }
+            }
+            let listing = client
+                .send_request(s::ListSessionsRequest::new().cwd(nested.clone()))
+                .block_task()
+                .await?;
+            assert!(listing.sessions.is_empty());
+            let refused_load = client
+                .send_request(s::LoadSessionRequest::new(parent.clone(), nested.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused_load), -32002, "{refused_load:?}");
+            let refused_resume = client
+                .send_request(s::ResumeSessionRequest::new(child.clone(), nested.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused_resume), -32002, "{refused_resume:?}");
+            client
+                .send_request(s::LoadSessionRequest::new(parent.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            client
+                .send_request(s::ResumeSessionRequest::new(child.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            assert_eq!(
+                prompt(&client, &child, text("Continue in the same directory"))
+                    .await?
+                    .stop_reason,
+                s::StopReason::EndTurn
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        let request: Value = serde_json::from_str(request).unwrap();
+        request["tools"].as_array().is_none_or(Vec::is_empty)
+    }));
+    assert!(requests[1].contains("Retain this conversation"));
+}
+
+#[tokio::test]
 async fn acp_fork_preserves_context_and_title_updates_stay_with_one_session() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![

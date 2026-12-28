@@ -326,6 +326,9 @@ pub enum Record {
         /// workspace granted). Absent in journals written before M2.
         #[serde(default)]
         workspace: Option<String>,
+        /// ACP project association when there is no workspace grant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_cwd: Option<String>,
         /// Sorted granted tool names. Absent in journals written before M2.
         #[serde(default)]
         tools: Option<Vec<String>>,
@@ -603,6 +606,8 @@ pub struct SessionState {
     pub grants_recorded: bool,
     pub grants_workspace: Option<String>,
     pub grants_tools: Vec<String>,
+    /// The ACP cwd is advisory metadata and confers no workspace grant.
+    pub(crate) acp_cwd: Option<String>,
     pub messages: Vec<Message>,
     pub open_run: Option<String>,
     /// Attempts with no recorded result: effect unknown.
@@ -638,6 +643,23 @@ pub struct OpenJob {
 }
 
 impl SessionState {
+    pub(crate) fn acp_workspace(&self) -> Option<&str> {
+        self.grants_workspace.as_deref().or(self.acp_cwd.as_deref())
+    }
+
+    pub(crate) fn check_acp_cwd(&self, cwd: &Path) -> Result<(), HarnessError> {
+        if self
+            .acp_cwd
+            .as_deref()
+            .is_some_and(|saved| Path::new(saved) != cwd)
+        {
+            return Err(HarnessError::SessionInvalid(
+                "directory differs from the recorded ACP cwd".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Answered attempts and known effects are separate facts. Never replay an
     /// uncertain result as dangling, or treat its receipt as reconciliation.
     pub fn effects_unknown(&self) -> bool {
@@ -948,7 +970,7 @@ impl SessionStore {
         let _lock = self.lock(session_id)?;
         let snapshot = self.display_snapshot(session_id)?;
         if !snapshot.state.grants_recorded
-            || snapshot.state.grants_workspace.as_deref().map(Path::new) != Some(workspace)
+            || snapshot.state.acp_workspace().map(Path::new) != Some(workspace)
             || snapshot.state.open_run.is_some()
             || snapshot.state.torn_tail.is_some()
             || snapshot.state.unterminated_tail
@@ -1082,7 +1104,23 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
-        self.create_with_records(session_id, id, &[])
+        self.create_with_records(session_id, id, &[], None)
+    }
+
+    pub(crate) fn create_acp(
+        &self,
+        session_id: &str,
+        id: &SessionIdentity,
+        cwd: &Path,
+    ) -> Result<Journal, HarnessError> {
+        let cwd = if id.workspace.is_none() {
+            Some(cwd.to_str().ok_or_else(|| {
+                HarnessError::SessionInvalid("the canonical ACP cwd is not UTF-8".into())
+            })?)
+        } else {
+            None
+        };
+        self.create_with_records(session_id, id, &[], cwd)
     }
 
     fn create_with_records(
@@ -1090,6 +1128,7 @@ impl SessionStore {
         session_id: &str,
         id: &SessionIdentity,
         initial: &[Record],
+        acp_cwd: Option<&str>,
     ) -> Result<Journal, HarnessError> {
         let path = self.path(session_id)?;
         crate::private::ensure_dirs(&self.home, &self.dir)?;
@@ -1119,6 +1158,7 @@ impl SessionStore {
                 system_sha256: id.system_sha256.clone(),
                 instructions: id.instructions.clone(),
                 workspace: id.workspace.clone(),
+                acp_cwd: acp_cwd.map(str::to_owned),
                 tools: Some(id.tools.clone()),
             })
             .and_then(|_| initial.iter().try_for_each(|r| j.append(r)))
@@ -2038,16 +2078,23 @@ fn apply(
             model,
             system_sha256,
             workspace,
+            acp_cwd,
             tools,
             ..
         } => {
             if scan.started {
                 return Err(corrupt(offset, "duplicate session_started"));
             }
+            if acp_cwd.as_deref().is_some_and(|cwd| {
+                workspace.is_some() || tools.is_none() || !Path::new(cwd).is_absolute()
+            }) {
+                return Err(corrupt(offset, "invalid ACP cwd metadata"));
+            }
             scan.started = true;
             st.grants_recorded = tools.is_some();
             st.grants_workspace = workspace;
             st.grants_tools = tools.unwrap_or_default();
+            st.acp_cwd = acp_cwd;
             st.agent_id = agent_id;
             st.session_id = session_id;
             st.provider = provider;
@@ -2093,6 +2140,7 @@ fn apply(
             st.grants_recorded = true;
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
+            st.acp_cwd = None;
         }
         Record::ApprovalRequested {
             run_id,

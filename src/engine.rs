@@ -36,7 +36,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -959,8 +959,11 @@ impl Engine {
 
     pub(crate) fn create_acp_session(
         &self,
+        cwd: &Path,
     ) -> Result<(String, Option<FreshGoalSession>), HarnessError> {
-        let id = self.create_session()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let sha = sha256_hex(self.system_pin_text.as_bytes());
+        self.store.create_acp(&id, &self.identity(&sha), cwd)?;
         let fresh_goal = if self.goal.is_some() {
             let path = self.store.path(&id)?;
             let journal = crate::private::open_read(self.store.home(), &path)?.metadata()?;
@@ -981,6 +984,23 @@ impl Engine {
         parent: &str,
         at: Option<usize>,
     ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
+        self.fork_session_for(parent, at, None)
+    }
+
+    pub(crate) fn fork_acp_session(
+        &self,
+        parent: &str,
+        cwd: &Path,
+    ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
+        self.fork_session_for(parent, None, Some(cwd))
+    }
+
+    fn fork_session_for(
+        &self,
+        parent: &str,
+        at: Option<usize>,
+        acp_cwd: Option<&Path>,
+    ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
         if self.delegation.is_some() {
             return Err(HarnessError::SessionInvalid(
                 "cannot fork with shared delegation enabled".into(),
@@ -990,6 +1010,9 @@ impl Engine {
         self.store.inspect_fork_parent(parent)?;
         let lock = self.store.lock(parent)?;
         let source = self.store.fork_source(parent, at, &lock)?;
+        if let Some(cwd) = acp_cwd {
+            source.whole.check_acp_cwd(cwd)?;
+        }
         let req = RunRequest {
             task: String::new(),
             session_id: Some(parent.to_string()),
