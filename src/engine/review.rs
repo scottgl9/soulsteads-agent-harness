@@ -216,7 +216,7 @@ impl Engine {
             return Err(invalid("use --accept-overlap only with --apply"));
         }
         let store = self.review_store()?;
-        let child_lock = store.lock_existing_for_read(child)?;
+        let child_lock = store.lock_review_fork(child)?;
         let fork = store.review_snapshot(child, &child_lock, None)?;
         self.review_identity(&fork)?;
         let lineage = fork

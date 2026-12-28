@@ -233,6 +233,34 @@ fn invalid(reason: &str) -> HarnessError {
 }
 
 impl SessionStore {
+    /// A fresh fork has a journal but no lock file until its first run.
+    /// An unlocked read can explain a refusal, never authorize a join.
+    pub(crate) fn lock_review_fork(&self, child: &str) -> Result<SessionLock, HarnessError> {
+        let path = self.path(child)?.with_extension("lock");
+        match crate::private::open_read(&self.home, &path) {
+            Ok(file) => self.shared_lock(&path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (state, bytes) = self.read_fork_parent(child)?;
+                if state.forked_from.is_some()
+                    && state.torn_tail.is_none()
+                    && !state.unterminated_tail
+                    && matches!(
+                        records_from_bytes(&bytes)?.last(),
+                        Some(Record::ParallelReview {
+                            event: Event::Forked { .. }
+                        })
+                    )
+                {
+                    return Err(invalid(
+                        "finish a normal turn in the working fork before joining",
+                    ));
+                }
+                Err(error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Never write a receipt that the next reconciliation cannot see.
     pub(crate) fn append_review(
         &self,

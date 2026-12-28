@@ -1212,6 +1212,36 @@ async fn continue_cli(dir: &Path, cfg: &Path, session: &str, task: &str) {
     assert!(out.status.success(), "{out:?}");
 }
 
+async fn check_fresh_review_fork(dir: &Path, cfg: &Path, parent: &str, child: &str) {
+    let sessions = dir.join("home/agents/tester/sessions");
+    let original = sessions.join(format!("{parent}.jsonl"));
+    let fork = sessions.join(format!("{child}.jsonl"));
+    let marker = original.with_extension("lock");
+    let snapshot = || [&original, &marker, &fork].map(|path| std::fs::read(path).unwrap());
+    let before = snapshot();
+    assert!(!fork.with_extension("lock").exists());
+    let pin = "1".repeat(64);
+    for args in [
+        &["join-review", child][..],
+        &["join-review", child, "--apply", &pin][..],
+    ] {
+        let refused = review_cli(dir, cfg, args, 2).await;
+        assert_eq!(refused["code"], "session_invalid");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("working fork") && message.contains("turn"),
+            "{message}"
+        );
+        assert_eq!(snapshot(), before);
+        assert!(!fork.with_extension("lock").exists());
+    }
+    let missing = uuid::Uuid::new_v4().to_string();
+    let unknown = review_cli(dir, cfg, &["join-review", &missing], 2).await;
+    assert_eq!(unknown["code"], "session_not_found");
+    assert!(!sessions.join(format!("{missing}.lock")).exists());
+    assert!(!sessions.join(format!("{missing}.jsonl")).exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_review_keeps_working_then_resumes_and_joins_once() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1240,6 +1270,7 @@ async fn parallel_review_keeps_working_then_resumes_and_joins_once() {
     assert_eq!(fork["parent_session_id"], parent);
     assert_eq!(fork["task_id"], "test-task");
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    check_fresh_review_fork(d, &cfg, &parent, child).await;
     let pending = review_cli(d, &cfg, &["receive-review", &parent, attempt], 6).await;
     assert_eq!(pending["state"], "TASK_STATE_WORKING");
     assert!(pending.get("untrusted_peer_text").is_none());
@@ -1413,6 +1444,19 @@ async fn parallel_review_refuses_corrupt_history_or_a_fork_after_receipt() {
     let after = std::fs::read_to_string(&journal).unwrap();
     let received = after.strip_prefix(&before).unwrap();
     continue_cli(d, &cfg, &parent, "Evaluate the review").await;
+    // Even a complete result cannot be joined without holding the fork lock.
+    let marker = home.join(format!("agents/tester/sessions/{child}.lock"));
+    let saved = marker.with_extension("saved");
+    let writer = std::fs::File::open(&marker).unwrap();
+    writer.try_lock().unwrap();
+    let busy = review_cli(d, &cfg, &["join-review", child], 2).await;
+    assert_eq!(busy["code"], "session_locked");
+    drop(writer);
+    std::fs::rename(&marker, &saved).unwrap();
+    let missing = review_cli(d, &cfg, &["join-review", child], 3).await;
+    assert_eq!(missing["code"], "io_error");
+    assert!(!marker.exists());
+    std::fs::rename(&saved, &marker).unwrap();
     let preview = review_cli(d, &cfg, &["join-review", child], 0).await;
     review_cli(
         d,

@@ -1447,8 +1447,11 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<SessionLock, HarnessError> {
         let path = self.path(session_id)?.with_extension("lock");
-        let mut file = crate::private::open_read(&self.home, &path)?;
-        self.check_link(&file, &path)?;
+        self.shared_lock(&path, crate::private::open_read(&self.home, &path)?)
+    }
+
+    fn shared_lock(&self, path: &Path, mut file: File) -> Result<SessionLock, HarnessError> {
+        self.check_link(&file, path)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(SessionLock { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
