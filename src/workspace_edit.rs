@@ -67,10 +67,10 @@ impl crate::tools::Tool for Tool {
         TOOL
     }
     fn description(&self) -> &str {
-        "Review exact replacements across up to eight existing UTF-8 workspace files. Use one unique old string per file. Read the file first. The operator reviews this batch before it can change files."
+        "Propose up to eight exact replacements in existing UTF-8 workspace files for operator review. Read each file first. Repeat a path for multiple changes. Each old string must match once in the original file without overlapping another match."
     }
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","properties":{"edits":{"type":"array","minItems":1,"maxItems":8,"items":{
+        serde_json::json!({"type":"object","properties":{"edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{
             "type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"}},
             "required":["path","old_string","new_string"],"additionalProperties":false
         }}},"required":["edits"],"additionalProperties":false})
@@ -88,7 +88,7 @@ impl crate::tools::Tool for Tool {
         ))
     }
 }
-const MAX_FILES: usize = 8;
+const MAX_EDITS: usize = 8;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_RECORD: usize = MAX_TEXT * 12 + 32 * 1024;
 const AREA: &str = "workspace-edits";
@@ -160,13 +160,28 @@ impl Directory {
 }
 
 #[derive(Deserialize, Serialize)]
-struct FileEdit {
+struct Fragment {
     edit: Edit,
     line: usize,
-    // Only fresh previews use this display coordinate. Keep receipts and
-    // existing recovery manifests independent of how we display the diff.
+    // Preserve input order in the confirmation even after grouping by path
+    // and sorting the fragments into source order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_position: Option<usize>,
+    // These display coordinates are only needed for fresh previews.
     #[serde(skip)]
     column: usize,
+    #[serde(skip)]
+    updated: (usize, usize),
+}
+
+#[derive(Deserialize, Serialize)]
+struct FileEdit {
+    // Keep the first fragment in the original v1 manifest fields. Each file
+    // still has one stamp, one exchange and one recovery entry.
+    #[serde(flatten)]
+    first: Fragment,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional: Vec<Fragment>,
     parent: Directory,
     stamp: Stamp,
     before: String,
@@ -198,6 +213,16 @@ pub struct Change<'a> {
     pub new_string: &'a str,
     pub before_sha256: String,
     pub after_sha256: String,
+    #[serde(flatten)]
+    pub position: Option<Part>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Part {
+    pub part: usize,
+    pub parts: usize,
+    pub updated_line: usize,
+    pub updated_column: usize,
 }
 
 #[derive(Serialize)]
@@ -315,26 +340,18 @@ fn describe_path(path: &str, error: io::Error) -> io::Error {
     refuse(format!("{path}: {error}"))
 }
 
-pub fn preview(
-    root: &Path,
-    edits: Edits,
-    max_write: usize,
-    cancel: &CancellationToken,
-) -> io::Result<Review> {
-    if !(1..=MAX_FILES).contains(&edits.edits.len()) {
-        return Err(refuse("choose one to eight distinct existing files"));
+struct FileRequest {
+    path: String,
+    edits: Vec<(usize, Edit)>,
+}
+
+fn group_edits(edits: Edits) -> io::Result<Vec<FileRequest>> {
+    if !(1..=MAX_EDITS).contains(&edits.edits.len()) {
+        return Err(refuse("choose one to eight replacements in existing files"));
     }
-    let root = root.canonicalize()?;
-    let base = Dir::open_base(&root)?;
-    let directory = Directory::new(&base)?;
-    let mut names = BTreeSet::new();
-    let mut inodes = BTreeSet::new();
-    let mut files = Vec::new();
-    let mut budget = 0;
-    for edit in edits.edits {
-        if cancel.is_cancelled() {
-            return Err(refuse("edit review cancelled"));
-        }
+    // Preserve the first appearance of each file for approval and partial writes.
+    let mut files = Vec::<FileRequest>::new();
+    for (index, edit) in edits.edits.into_iter().enumerate() {
         if edit.old_string.is_empty()
             || edit.old_string == edit.new_string
             || edit.new_string.contains('\0')
@@ -344,52 +361,113 @@ pub fn preview(
                 "each exact replacement needs different bounded old and new text",
             ));
         }
-        if !names.insert(edit.path.clone()) {
-            return Err(refuse("use one replacement per path"));
+        if let Some(file) = files.iter_mut().find(|file| file.path == edit.path) {
+            file.edits.push((index + 1, edit));
+        } else {
+            files.push(FileRequest {
+                path: edit.path.clone(),
+                edits: vec![(index + 1, edit)],
+            });
         }
-        let (parent, name) = approved_path(&edit.path)?;
+    }
+    Ok(files)
+}
+
+fn position(prefix: &str) -> (usize, usize) {
+    let line = 1 + prefix.bytes().filter(|b| *b == b'\n').count();
+    let column = 1 + prefix.rsplit('\n').next().unwrap().chars().count();
+    (line, column)
+}
+
+fn replacements(
+    before: &str,
+    edits: Vec<(usize, Edit)>,
+    cap: usize,
+) -> io::Result<(String, Vec<Fragment>)> {
+    let mut matches = Vec::new();
+    for (number, edit) in edits {
+        let Some(index) = before.find(&edit.old_string) else {
+            return Err(refuse("exact old text was not found"));
+        };
+        // A second occurrence can overlap the first, e.g. "aaa" in "aaaa".
+        let next = index + edit.old_string.chars().next().unwrap().len_utf8();
+        if before[next..].contains(&edit.old_string) {
+            return Err(refuse("include more context to make the old text unique"));
+        }
+        matches.push((index, number, edit));
+    }
+    // Read only the original when locating matches. Copy source ranges in
+    // order so previously inserted text cannot become another match.
+    matches.sort_by_key(|m| m.0);
+    let multiple = matches.len() > 1;
+    let mut cursor = 0;
+    let mut after = String::with_capacity(before.len());
+    let mut fragments = Vec::new();
+    for (index, number, edit) in matches {
+        if index < cursor {
+            return Err(refuse("replacements overlap in the original file"));
+        }
+        after.push_str(&before[cursor..index]);
+        let (line, column) = position(&before[..index]);
+        let updated = position(&after);
+        after.push_str(&edit.new_string);
+        cursor = index + edit.old_string.len();
+        fragments.push(Fragment {
+            edit,
+            line,
+            column,
+            updated,
+            request_position: multiple.then_some(number),
+        });
+    }
+    after.push_str(&before[cursor..]);
+    if after.len() > cap {
+        return Err(refuse("edited file exceeds the edit budget"));
+    }
+    if after == before {
+        return Err(refuse("combined replacements leave the file unchanged"));
+    }
+    Ok((after, fragments))
+}
+
+pub fn preview(
+    root: &Path,
+    edits: Edits,
+    max_write: usize,
+    cancel: &CancellationToken,
+) -> io::Result<Review> {
+    let requests = group_edits(edits)?;
+    let root = root.canonicalize()?;
+    let base = Dir::open_base(&root)?;
+    let directory = Directory::new(&base)?;
+    let mut inodes = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut budget = 0;
+    for FileRequest { path, edits } in requests {
+        if cancel.is_cancelled() {
+            return Err(refuse("edit review cancelled"));
+        }
+        let (parent, name) = approved_path(&path)?;
         let parent = base
             .walk(parent, None)
-            .map_err(|e| describe_path(&edit.path, e))?;
+            .map_err(|e| describe_path(&path, e))?;
         let identity = Directory::new(&parent)?;
         if identity.device != directory.device {
             return Err(refuse("file path crosses a mount"));
         }
         let cap = max_write.min(MAX_TEXT - budget);
-        let (file, stamp) = open_owned(&parent, name, directory.device)
-            .map_err(|e| describe_path(&edit.path, e))?;
+        let (file, stamp) =
+            open_owned(&parent, name, directory.device).map_err(|e| describe_path(&path, e))?;
         if !inodes.insert((stamp.device, stamp.inode)) {
             return Err(refuse("two paths resolve to the same file"));
         }
-        let before = load_file(&file, &stamp, cap).map_err(|e| describe_path(&edit.path, e))?;
-        let Some(index) = before.find(&edit.old_string) else {
-            return Err(refuse(format!(
-                "{}: exact old text was not found",
-                edit.path
-            )));
-        };
-        // A second occurrence can overlap the first, e.g. "aaa" in "aaaa".
-        let next = index + edit.old_string.chars().next().unwrap().len_utf8();
-        if before[next..].contains(&edit.old_string) {
-            return Err(refuse(format!(
-                "{}: include more context to make the old text unique",
-                edit.path
-            )));
-        }
-        if before.len() - edit.old_string.len() + edit.new_string.len() > cap {
-            return Err(refuse(format!(
-                "{}: edited file exceeds the edit budget",
-                edit.path
-            )));
-        }
-        let after = before.replacen(&edit.old_string, &edit.new_string, 1);
-        let line = 1 + before[..index].bytes().filter(|b| *b == b'\n').count();
-        let column = 1 + before[..index].rsplit('\n').next().unwrap().chars().count();
+        let before = load_file(&file, &stamp, cap).map_err(|e| describe_path(&path, e))?;
+        let (after, mut fragments) =
+            replacements(&before, edits, cap).map_err(|e| describe_path(&path, e))?;
         budget += before.len().max(after.len());
         files.push(FileEdit {
-            edit,
-            line,
-            column,
+            first: fragments.remove(0),
+            additional: fragments,
             parent: identity,
             stamp,
             before,
@@ -404,14 +482,31 @@ pub fn preview(
 }
 
 impl FileEdit {
-    fn change(&self) -> Change<'_> {
+    fn path(&self) -> &str {
+        &self.first.edit.path
+    }
+}
+
+impl Fragment {
+    fn change(&self, part: usize, parts: usize, before: &str, after: &str) -> Change<'_> {
         use std::fmt::Write;
         let column = self.column;
-        let mut diff = format!(
-            "{:?} · line {}, column {column}\n",
-            self.edit.path, self.line
-        );
-        for (marker, fragment) in [('-', &self.edit.old_string), ('+', &self.edit.new_string)] {
+        let (updated_line, updated_column) = self.updated;
+        let mut diff = if parts == 1 {
+            format!(
+                "{:?} · line {}, column {column}\n",
+                self.edit.path, self.line
+            )
+        } else {
+            format!("{:?} · part {part} of {parts}\n", self.edit.path)
+        };
+        for (marker, fragment, line, col) in [
+            ('-', &self.edit.old_string, self.line, column),
+            ('+', &self.edit.new_string, updated_line, updated_column),
+        ] {
+            if parts > 1 {
+                writeln!(diff, "{marker} line {line}, column {col}").unwrap();
+            }
             if fragment.is_empty() {
                 diff.push_str("+ (delete)\n");
                 continue;
@@ -419,7 +514,7 @@ impl FileEdit {
             for (index, part) in fragment.split_inclusive('\n').enumerate() {
                 // Quote every row separately. Tabs, control characters, line endings
                 // and whitespace at either end must stay visible during approval.
-                writeln!(diff, "{marker} {} | {part:?}", self.line + index).unwrap();
+                writeln!(diff, "{marker} {} | {part:?}", line + index).unwrap();
             }
         }
         Change {
@@ -429,15 +524,33 @@ impl FileEdit {
             diff,
             old_string: &self.edit.old_string,
             new_string: &self.edit.new_string,
-            before_sha256: digest(self.before.as_bytes()),
-            after_sha256: digest(self.after.as_bytes()),
+            before_sha256: before.to_owned(),
+            after_sha256: after.to_owned(),
+            position: (parts > 1).then_some(Part {
+                part,
+                parts,
+                updated_line,
+                updated_column,
+            }),
         }
     }
 }
 
 impl Review {
     pub fn changes(&self) -> Vec<Change<'_>> {
-        self.files.iter().map(FileEdit::change).collect()
+        let mut changes = Vec::new();
+        for file in &self.files {
+            let before = digest(file.before.as_bytes());
+            let after = digest(file.after.as_bytes());
+            let parts = 1 + file.additional.len();
+            for (index, fragment) in std::iter::once(&file.first)
+                .chain(&file.additional)
+                .enumerate()
+            {
+                changes.push(fragment.change(index + 1, parts, &before, &after));
+            }
+        }
+        changes
     }
 
     pub fn receipt(&self) -> io::Result<String> {
@@ -494,7 +607,7 @@ impl Review {
 }
 
 fn check_file<'a>(base: &Dir, file: &'a FileEdit) -> io::Result<(Dir, &'a OsStr, File)> {
-    let (relative, name) = approved_path(&file.edit.path)?;
+    let (relative, name) = approved_path(file.path())?;
     let parent = base.walk(relative, None)?;
     if Directory::new(&parent)? != file.parent {
         return Err(refuse("The parent directory changed. Review again."));
@@ -631,7 +744,7 @@ fn apply_file(
             || Directory::new(
                 &review
                     .current_base()?
-                    .walk(approved_path(&file.edit.path)?.0, None)?,
+                    .walk(approved_path(file.path())?.0, None)?,
             )? != file.parent
         {
             return Err(refuse("target changed immediately after replacement"));
@@ -649,7 +762,7 @@ fn apply_file(
 pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Result<Report> {
     let base = review.current_base()?;
     for file in &review.files {
-        check_file(&base, file).map_err(|e| describe_path(&file.edit.path, e))?;
+        check_file(&base, file).map_err(|e| describe_path(file.path(), e))?;
     }
     if cancel.is_cancelled() {
         return Err(refuse("cancelled before writing files"));
@@ -695,7 +808,7 @@ pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Res
             report.status = "incomplete";
         }
         report.files.push(FileReport {
-            path: file.edit.path.clone(),
+            path: file.path().to_owned(),
             status: result.0,
             detail: result.1,
         });
@@ -725,14 +838,14 @@ pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_
             .review
             .files
             .iter()
-            .find(|file| file.edit.path == path)
+            .find(|file| file.path() == path)
             .ok_or_else(|| refuse("path is absent from the reviewed edit"))?;
         return Ok(serde_json::Value::String(file.before.clone()));
     }
     let base = manifest.review.current_base();
     let snapshot = |file: &FileEdit, index| {
         let base = base.as_ref().map_err(|error| refuse(error.to_string()))?;
-        let (path, name) = approved_path(&file.edit.path)?;
+        let (path, name) = approved_path(file.path())?;
         let parent = base.walk(path, None)?;
         if Directory::new(&parent)? != file.parent {
             return Ok(serde_json::json!({"current": "parent_changed"}));
@@ -754,7 +867,7 @@ pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_
     };
     let files: Vec<_> = manifest.review.files.iter().enumerate().map(|(index, file)| {
         serde_json::json!({
-            "path": file.edit.path,
+            "path": file.path(),
             "observed": snapshot(file, index).unwrap_or_else(|error| serde_json::json!({"current":"unavailable","detail":error.to_string()})),
         })
     }).collect();

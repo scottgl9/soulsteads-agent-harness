@@ -160,25 +160,45 @@ Grant the tools the task needs:
 
 ### Review an edit across existing files
 
-Add `edit_files` to `grants.tools` to let Harness propose a batch of exact
-replacements. The old text must occur exactly once, including overlapping
-matches. The terminal, ACP permission request and CLI preview show the file,
-starting line and column (both count from one, with one column per Unicode
-scalar value), and numbered fragments. A minus sign marks removed text and
-a plus sign marks its replacement. Quotes and escapes make spaces, tabs and
-line endings visible. The preview omits surrounding file text. CLI and ACP
-also include the original strings and a `diff` field for each change.
+Add `edit_files` to `grants.tools` to let Harness propose up to eight exact
+replacements in existing UTF-8 files. Repeat a path for multiple changes in
+one file. Each old string must occur exactly once in the original, including
+overlapping matches. Two changes may touch at their edges. Harness refuses
+overlapping ranges and changes that cancel each other out. Text inserted by
+one replacement cannot become the target of another.
+
+The terminal, ACP permission request and CLI preview group changes in order
+of each file's first appearance. Within a file, review each numbered part in
+source order. A minus sign marks original text and a plus sign marks its
+replacement. Positions start at one, with one column per Unicode scalar
+value. A replacement can move the next part to a different line or column,
+so the review shows both positions for multi-part edits. Quotes and escapes
+make spaces, tabs and line endings visible. Surrounding text stays hidden.
+
+The CLI preview and ACP permission request include one `files` entry per
+replacement. Each entry has the original and replacement strings, a `diff`
+and hashes of the complete original and updated file. Repeated paths also
+have `part`, `parts`, `updated_line` and `updated_column`. Apply and recovery
+report each file once. Reordering the request requires a fresh CLI preview.
 
 Page Down shows the rest of the terminal review on smaller screens.
 Type `yes` and press Enter to apply that batch, or press Escape to decline.
-Each batch requires its own approval. A stale review stops before the next
-write. Reopen the files and review a fresh edit if the source changed.
+Each batch requires its own approval. If the terminal or ACP client cannot
+show the full review within 8,192 characters, split the request. A stale
+review stops before the next write. Reopen the files and review a fresh
+edit if the source changed.
 
-The standalone CLI uses the same configured workspace and limits. An edits
-file looks like this:
+The standalone CLI uses the same configured workspace and limits. For
+example, save this batch in `request.json`.
 
 ```json
-{"edits":[{"path":"src/lib.rs","old_string":"old_name","new_string":"new_name"},{"path":"README.md","old_string":"old_name","new_string":"new_name"}]}
+{
+  "edits": [
+    {"path":"src/lib.rs","old_string":"fn old_name()","new_string":"fn new_name()"},
+    {"path":"README.md","old_string":"old_name","new_string":"new_name"},
+    {"path":"src/lib.rs","old_string":"old_name();","new_string":"new_name();"}
+  ]
+}
 ```
 
 ```bash
@@ -195,9 +215,9 @@ leaves a missing home untouched. Apply creates it privately. If another
 command creates it first, preview again. Older confirmation codes also need
 a fresh preview. Existing recovery records remain readable without a profile.
 
-The request also accepts `-` for stdin. The review permits one unique exact
-replacement per file, up to eight existing workspace files and 2 MiB of
-file contents. The configured write limit still applies to each file. Paths
+The request also accepts `-` for stdin. The request limit is 8 KiB. Each
+file counts once toward the 2 MiB total at the larger of its original and
+updated sizes. The configured write limit applies to each file. Paths
 through symlinks, hard-linked files, mounted files, `.git`, and special file
 metadata are refused. The workspace must sit outside the private Harness
 home and its control files.

@@ -86,7 +86,19 @@ pub fn args_summary(name: &str, args: &Value) -> String {
             .get("files")
             .or_else(|| args.get("edits"))
             .and_then(Value::as_array)
-            .map(|files| format!("{} files", files.len())),
+            .map(|edits| {
+                let files = edits
+                    .iter()
+                    .filter_map(|e| e["path"].as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let noun = if files == 1 { "file" } else { "files" };
+                if files == edits.len() {
+                    format!("{files} {noun}")
+                } else {
+                    format!("{} edits in {files} {noun}", edits.len())
+                }
+            }),
         "run_command" => args.get("argv").and_then(Value::as_array).map(|a| {
             a.iter()
                 .map(|x| x.as_str().unwrap_or("?").to_string())

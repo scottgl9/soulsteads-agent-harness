@@ -310,7 +310,7 @@ fn tool_kind(name: &str) -> s::ToolKind {
 
 fn tool_title(name: &str, args: &Value) -> String {
     match name {
-        "run_command" | "search_files" => {
+        "run_command" | "search_files" | crate::workspace_edit::TOOL => {
             format!("{name} {}", crate::interactive::args_summary(name, args))
         }
         _ => match args.get("path").and_then(Value::as_str) {

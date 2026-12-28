@@ -588,6 +588,101 @@ async fn edit_permission_shows_only_numbered_fragments_and_honors_denial() {
 }
 
 #[tokio::test]
+async fn one_permission_covers_the_complete_numbered_review_of_a_single_file() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"edits":[{"path":"a.txt","old_string":"end","new_string":"done"},{"path":"a.txt","old_string":"old","new_string":"new\nrow"}]}"#;
+    let srv = start(vec![
+        ok(calls_body(&[("c1", "edit_files", args)])),
+        ok(text_body("applied")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["edit_files"];
+    let file = s.workspace().join("a.txt");
+    std::fs::write(&file, "private\nλ old\tend suffix").unwrap();
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            prompt(&cx, &sid, text("edit both parts of a.txt")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let perms = rec.perms.lock().unwrap();
+    assert_eq!(perms.len(), 1);
+    let permission = serde_json::to_value(&perms[0]).unwrap();
+    let call = &permission["toolCall"];
+    assert_eq!(call["title"], "edit_files 2 edits in 1 file");
+    let files = call["rawInput"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["old_string"], "old");
+    assert_eq!(files[1]["new_string"], "done");
+    assert_eq!(files[1]["line"], 2);
+    assert_eq!(files[1]["column"], 7);
+    assert_eq!(files[1]["updated_line"], 3);
+    assert_eq!(files[1]["updated_column"], 5);
+    let shown = call["content"][0]["content"]["text"].as_str().unwrap();
+    for row in [
+        "part 1 of 2",
+        "part 2 of 2",
+        "- line 2, column 7",
+        "+ line 3, column 5",
+        r#"+ 3 | "done""#,
+    ] {
+        assert!(shown.contains(row), "{shown}");
+    }
+    for hidden in ["private", "suffix"] {
+        assert!(!permission.to_string().contains(hidden));
+    }
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "private\nλ new\nrow\tdone suffix"
+    );
+    assert_eq!(
+        std::fs::read_dir(s.home().join("workspace-edits"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_second_fragment_refuses_the_entire_edit_before_permission() {
+    let d = tempfile::tempdir().unwrap();
+    // A small request can expand to thousands of numbered, quoted rows.
+    let args = json!({"edits":[
+        {"path":"a","old_string":"one","new_string":"first"},
+        {"path":"a","old_string":"two","new_string":"\n".repeat(1000)}
+    ]})
+    .to_string();
+    let srv = start(vec![
+        ok(calls_body(&[("large", "edit_files", &args)])),
+        ok(text_body("not applied")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["edit_files"];
+    let file = s.workspace().join("a");
+    std::fs::write(&file, "one two").unwrap();
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            prompt(&cx, &sid, text("edit both parts")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(rec.perms.lock().unwrap().is_empty());
+    assert!(srv.requests.lock().unwrap()[1].contains("split the edit"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "one two");
+    assert!(!s.home().join("workspace-edits").exists());
+}
+
+#[tokio::test]
 async fn prompt_with_tool_call_streams_updates_and_permission_allows_write() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

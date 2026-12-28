@@ -2060,6 +2060,51 @@ async fn tui_startup_admits_ready_stop_before_dispatching_first_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_reviews_every_fragment_of_a_file_before_writing_it_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let args = r#"{"edits":[{"path":"a.txt","old_string":"end","new_string":"done"},{"path":"a.txt","old_string":"old","new_string":"new\nrow"}]}"#;
+    let srv = start(vec![
+        ok(calls_body(&[("request", "edit_files", args)])),
+        ok(text_body("All edits complete")),
+    ])
+    .await;
+    let mut s = Setup::new(temp.path(), &srv.url);
+    s.tools = &["edit_files"];
+    let a = s.workspace().join("a.txt");
+    let original = "before767\nλ old\tend after934";
+    std::fs::write(&a, original).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
+    pty.resize(112, 36);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"edit both parts\r");
+    assert!(pty.wait_for_rendered("Review workspace edits", 5));
+    assert!(pty.wait_for_rendered("Type yes", 5));
+    let screen = pty.rendered_text();
+    for row in [
+        "part 1 of 2",
+        "part 2 of 2",
+        "- line 2, column 7",
+        "+ line 3, column 5",
+        r#"+ 3 | "done""#,
+    ] {
+        assert!(screen.contains(row), "missing {row} in {screen}");
+    }
+    assert!(!screen.contains("before767") && !screen.contains("after934"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), original);
+    assert!(!s.home().join("workspace-edits").exists());
+    pty.type_bytes(b"yes\r");
+    assert!(pty.wait_for_rendered("All edits complete", 5));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "before767\nλ new\nrow\tdone after934"
+    );
+    assert_eq!(std::fs::read_dir(s.workspace()).unwrap().count(), 2);
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() {
     let temp = tempfile::tempdir().unwrap();
     let arguments = r#"{"edits":[{"path":"a.txt","old_string":"apple","new_string":"pear"},{"path":"b.txt","old_string":"berry","new_string":"plum"}]}"#;
