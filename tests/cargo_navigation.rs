@@ -61,7 +61,8 @@ async fn compiler_disambiguates_aliased_call_and_returns_exact_ranges() {
     fs::create_dir(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
-        "[package]\nname='route-demo'\nversion='0.1.0'\nedition='2021'\n",
+        // The caller's temporary directory can be inside another Cargo workspace.
+        "[package]\nname='route-demo'\nversion='0.1.0'\nedition='2021'\n\n[workspace]\n",
     )
     .unwrap();
     fs::write(

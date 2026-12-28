@@ -629,11 +629,15 @@ async fn request_id_profile_refuses_before_dispatch_and_preserves_notifications(
 #[tokio::test]
 async fn close_settles_an_active_turn_before_releasing_the_websocket_attachment() {
     let root = tempfile::tempdir().unwrap();
-    let provider = start(vec![ok(calls_body(&[(
-        "write",
-        "write_file",
-        r#"{"path":"must-not-run.txt","content":"declined"}"#,
-    )])), ok(text_body("continued from another connection"))]).await;
+    let provider = start(vec![
+        ok(calls_body(&[(
+            "write",
+            "write_file",
+            r#"{"path":"must-not-run.txt","content":"declined"}"#,
+        )])),
+        ok(text_body("continued from another connection")),
+    ])
+    .await;
     let mut setup = Setup::new(root.path(), &provider.url);
     setup.grants_extra = "approval = { write_file = \"ask\" }";
     let service = Service::start(&setup, None).await;
@@ -642,15 +646,27 @@ async fn close_settles_an_active_turn_before_releasing_the_websocket_attachment(
     let session = first.new_session(&setup.workspace()).await;
     first.send(prompt(3, &session, "wait for approval")).await;
     first.permission(&session).await;
-    first.send(json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":session}})).await;
+    first
+        .send(
+            json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":session}}),
+        )
+        .await;
     assert_eq!(first.response(3).await["result"]["stopReason"], "cancelled");
     assert_eq!(first.response(4).await["result"], json!({}));
     assert!(!setup.workspace().join("must-not-run.txt").exists());
-    assert!(records(&setup, &session).iter().any(|row| row["kind"] == "run_finished" && row["status"] == "cancelled"));
+    assert!(records(&setup, &session)
+        .iter()
+        .any(|row| row["kind"] == "run_finished" && row["status"] == "cancelled"));
 
     let mut second = service.peer().await;
     second.init().await;
-    let attached = second.call(2, "session/resume", json!({"sessionId":session,"cwd":setup.workspace(),"mcpServers":[]})).await;
+    let attached = second
+        .call(
+            2,
+            "session/resume",
+            json!({"sessionId":session,"cwd":setup.workspace(),"mcpServers":[]}),
+        )
+        .await;
     assert!(attached["result"].is_object(), "{attached}");
     second.send(prompt(3, &session, "next turn")).await;
     assert_eq!(second.response(3).await["result"]["stopReason"], "end_turn");

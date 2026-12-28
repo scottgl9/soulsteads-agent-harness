@@ -1765,17 +1765,34 @@ async fn close_releases_a_slot_and_preserves_the_session_for_resume() {
             prompt(&client, &first, text("remember original history")).await?;
             let saved = std::fs::read(setup.session_path(&first)).unwrap();
             for _ in 0..2 {
-                client.send_request(s::CloseSessionRequest::new(first.clone())).block_task().await?;
+                client
+                    .send_request(s::CloseSessionRequest::new(first.clone()))
+                    .block_task()
+                    .await?;
             }
-            assert!(prompt(&client, &first, text("detached prompt")).await.is_err());
+            assert!(prompt(&client, &first, text("detached prompt"))
+                .await
+                .is_err());
             assert_eq!(std::fs::read(setup.session_path(&first)).unwrap(), saved);
             let second = new_session(&client, &setup.workspace()).await?;
             assert_ne!(first, second);
-            client.send_request(s::CloseSessionRequest::new(second)).block_task().await?;
             client
-                .send_request(s::ResumeSessionRequest::new(first.clone(), setup.workspace()))
-                .block_task().await?;
-            assert_eq!(prompt(&client, &first, text("continue after close")).await?.stop_reason, s::StopReason::EndTurn);
+                .send_request(s::CloseSessionRequest::new(second))
+                .block_task()
+                .await?;
+            client
+                .send_request(s::ResumeSessionRequest::new(
+                    first.clone(),
+                    setup.workspace(),
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                prompt(&client, &first, text("continue after close"))
+                    .await?
+                    .stop_reason,
+                s::StopReason::EndTurn
+            );
             Ok(())
         })
         .await

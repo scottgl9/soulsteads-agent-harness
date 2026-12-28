@@ -1064,11 +1064,15 @@ impl Shared {
         while session.active.lock().unwrap().is_some() {
             session.settled.notified().await;
         }
-        let mut owners = self.remote.as_ref().map(|remote| {
-            (remote, remote.scope.attachments.lock().unwrap())
-        });
+        let mut owners = self
+            .remote
+            .as_ref()
+            .map(|remote| (remote, remote.scope.attachments.lock().unwrap()));
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(sid).is_some_and(|current| Arc::ptr_eq(current, session)) {
+        if sessions
+            .get(sid)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
             sessions.remove(sid);
             if let Some((remote, owners)) = &mut owners {
                 if owners.get(sid) == Some(&remote.id) {

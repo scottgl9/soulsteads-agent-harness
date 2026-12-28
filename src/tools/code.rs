@@ -224,7 +224,9 @@ impl SearchFiles {
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
                 .build()
-                .map_err(|error| ToolError::Failed(format!("invalid regular expression: {error}")))?;
+                .map_err(|error| {
+                    ToolError::Failed(format!("invalid regular expression: {error}"))
+                })?;
             Some(regex)
         } else {
             None

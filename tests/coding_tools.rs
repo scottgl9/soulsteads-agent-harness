@@ -725,7 +725,13 @@ async fn search_files_filters_regex_matches_to_an_owned_file_glob() {
     let mut setup = Setup::new(scratch.path(), &server.url);
     setup.tools = &["search_files"];
     let workspace = setup.workspace();
-    for name in ["src/port.rs", "src/net/host.rs", "src/other.txt", "tests/fixtures.rs", "target/build.rs"] {
+    for name in [
+        "src/port.rs",
+        "src/net/host.rs",
+        "src/other.txt",
+        "tests/fixtures.rs",
+        "target/build.rs",
+    ] {
         let file = workspace.join(name);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "pub fn parse_port() {}\npub fn parse_host() {}\n").unwrap();
