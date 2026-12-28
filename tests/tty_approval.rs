@@ -571,12 +571,15 @@ async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() 
     pty.type_bytes(b"/help\r");
     assert!(pty.wait_for_rendered("/find [text]", 5));
     assert!(pty.wait_for_rendered("/copy [code]", 5));
+    // The bottom of the previous composer can still be visible mid-redraw.
+    assert!(pty.wait_for_rendered("PgUp/PgDn · Esc", 5));
     pty.type_bytes(b"\x1b");
-    assert!(pty.wait_for_rendered("Compose", 5));
+    assert!(pty.wait_for_rendered("Ctrl-F find", 5));
 
     pty.type_bytes(b"/find [tRaCe]\r");
     assert!(pty.wait_for_rendered("1/2", 5));
     assert!(pty.wait_for_rendered("[TRACE] reply.", 5));
+    assert!(pty.wait_for_rendered("Esc close", 5));
     pty.type_bytes(b"\x1b[B");
     assert!(pty.wait_for_rendered("2/2", 5));
     assert!(pty.wait_for_rendered("[TRACE] prompt", 5));
@@ -609,7 +612,36 @@ async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() 
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("Keep this unsent draft"));
-    assert!(!requests[2].contains("/find [tRaCe]") && !requests[2].contains("absent"));
+    assert!(!requests[2].contains("find [tRaCe]") && !requests[2].contains("absent"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_escape_and_find_in_one_read_keep_the_query_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Unexpected model request"))]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Ctrl-F find", 5));
+    for from_help in [true, false] {
+        if from_help {
+            pty.type_bytes(b"/help\r");
+            assert!(pty.wait_for_rendered("PgUp/PgDn · Esc", 5));
+        } else {
+            // Slash commands also accept leading whitespace.
+            pty.type_bytes(b"  ");
+        }
+        // A terminal may deliver Escape and the next slash as Alt+/.
+        pty.type_bytes(b"\x1b/find cobalt\r");
+        assert!(pty.wait_for_rendered("Find: cobalt", 5));
+        assert!(pty.wait_for_rendered("Esc close", 5));
+        pty.type_bytes(b"\x1b");
+        assert!(pty.wait_for_rendered("Ctrl-F find", 5));
+    }
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(setup.engine().0.store.list().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

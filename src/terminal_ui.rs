@@ -689,7 +689,15 @@ impl View {
             }
         }
         match input {
-            KeyEvent::Key(k) if k.kind != KeyEventKind::Release => {
+            KeyEvent::Key(mut k) if k.kind != KeyEventKind::Release => {
+                // Crossterm can decode Escape followed immediately by '/' as
+                // Alt+/. Dropping the slash would send a local /find as chat.
+                if k.code == KeyCode::Char('/')
+                    && k.modifiers == KeyModifiers::ALT
+                    && s.editor.lines().iter().all(|line| line.trim().is_empty())
+                {
+                    k.modifiers = KeyModifiers::NONE;
+                }
                 match k.code {
                     _ if interrupt(k) => interrupt_process(),
                     KeyCode::F(2) => s.toggle_activity(),
