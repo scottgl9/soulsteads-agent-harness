@@ -1008,6 +1008,9 @@ async fn tui_model_continuation_requires_a_visible_review_and_an_explicit_next_p
     assert!(pty.rendered_text().contains("y creates child"));
     pty.type_bytes(b"\x1b");
     assert!(pty.wait_for_rendered("Copper answer", 5));
+    // The answer can reappear before the old confirmation line is
+    // erased. Wait for the chat controls below it before reopening.
+    assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"/continue alt.toml\r");
     assert!(pty.wait_for_rendered("y creates child", 5));
     std::fs::write(&path, format!("{}\n", other.toml())).unwrap();
@@ -1018,6 +1021,7 @@ async fn tui_model_continuation_requires_a_visible_review_and_an_explicit_next_p
         pty.rendered_text()
     );
     assert_eq!(setup.engine().0.store.list().unwrap().len(), 1);
+    assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"/continue alt.toml\r");
     assert!(pty.wait_for_rendered("y creates child", 5));
     pty.type_bytes(b"yqueued prompt\r");
