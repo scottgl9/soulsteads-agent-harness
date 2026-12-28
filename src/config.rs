@@ -159,10 +159,10 @@ impl BeforeToolConfig {
 }
 
 /// Prompt-based `before_stop` completion check. The hook runs only when the
-/// working agent proposes a successful terminal stop (a response without tool
-/// calls). The checker is the SAME provider/model/endpoint as the agent, is
-/// given no tools by default and cannot change grants, providers or limits. All counts
-/// and the timeout are cumulative within one run and never reset.
+/// working agent proposes a nonblank answer without tool calls. The checker
+/// uses the same provider, model and endpoint as the agent, has no tools by
+/// default and cannot change grants, providers or limits. All counts and the
+/// timeout are cumulative within one run and never reset.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BeforeStopConfig {

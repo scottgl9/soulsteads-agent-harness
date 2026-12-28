@@ -1379,6 +1379,7 @@ async fn incomplete_replies_never_satisfy_a_gate() {
     legacy_call["choices"][0]["message"]["function_call"] =
         json!({"name": "fixture", "arguments": "{}"});
     for response in [
+        text_body(" \t\n"),
         first.replace("\"stop\"", "\"length\""),
         first.replace("\"stop\"", "null"),
         first.replace("\"stop\"", "\"unknown_finish\""),

@@ -3148,10 +3148,11 @@ impl Engine {
                             break 'run self.finish(&mut ctx, &run_id, RunStatus::Failed,
                                 Some("incomplete_workflow_turn".into()), None, turns, used, None).await?;
                         }
+                        let empty_output = resp.content.as_deref().is_none_or(|text| text.trim().is_empty());
                         if require_complete_advisory
                             && (resp.finish_reason.as_deref() != Some("stop")
                                 || !resp.tool_calls.is_empty()
-                                || resp.content.as_deref().is_none_or(|text| text.trim().is_empty()))
+                                || empty_output)
                         {
                             let (status, reason) = pre_check(&cancel, deadline).map_or_else(
                                 || (RunStatus::Blocked, crate::goal::team::ADVISORY_INCOMPLETE.into()),
@@ -3159,6 +3160,24 @@ impl Engine {
                             );
                             break 'run self.finish(
                                 &mut ctx, &run_id, status, Some(reason), None, turns, used, None,
+                            ).await?;
+                        }
+                        // Do not record an empty answer for replay or ask a checker
+                        // to approve it. Goals pause on inconclusive replies and
+                        // truncated empty turns keep their token-limit outcome.
+                        if empty_output && resp.tool_calls.is_empty() && self.goal.is_none()
+                            && resp.finish_reason.as_deref() != Some("length")
+                        {
+                            let e = HarnessError::provider_at(
+                                "response_validation",
+                                "malformed_response",
+                                "the model returned neither an answer nor a tool call",
+                            ).with_served_model(resp.served_model.clone());
+                            ctx.emit(Event::Error { code: e.code().into(), message: e.to_string() });
+                            self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                            break 'run self.finish(
+                                &mut ctx, &run_id, RunStatus::Failed, Some(e.to_string()),
+                                None, turns, used, Some(e.to_json()),
                             ).await?;
                         }
                         // Harness-unique ids; the provider's call ids may repeat across turns.
@@ -3195,11 +3214,6 @@ impl Engine {
                         }
 
                         if resp.tool_calls.is_empty() {
-                            let empty_output = resp
-                                .content
-                                .as_ref()
-                                .map(|text| text.trim().is_empty())
-                                .unwrap_or(true);
                             if resp.finish_reason.as_deref() == Some("length") && empty_output {
                                 break 'run self.finish(
                                     &mut ctx,

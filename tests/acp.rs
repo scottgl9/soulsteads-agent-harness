@@ -3712,6 +3712,57 @@ async fn streamed_provider_text_arrives_as_chunks_without_duplicating_the_messag
     assert_eq!(msgs, vec!["Hel", "lo ", "there"]);
 }
 
+#[tokio::test]
+async fn empty_final_reply_is_an_acp_error_and_a_new_prompt_still_works() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":" \n"},"finish_reason":"stop"}]}),
+        ])),
+        ok(sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":" \n"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"STAR851 "},"finish_reason":"stop"}]}),
+        ])),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.provider_extra = "stream = true";
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await?;
+            let error = prompt(&cx, &sid, text("First request")).await.unwrap_err();
+            assert!(error.to_string().contains("malformed_response"), "{error}");
+            assert_eq!(srv.requests.lock().unwrap().len(), 1);
+            let next = prompt(&cx, &sid, text("Try again")).await?;
+            assert_eq!(next.stop_reason, s::StopReason::EndTurn);
+            let chunks: Vec<_> = rec
+                .for_session(&sid)
+                .iter()
+                .filter_map(|u| match u {
+                    s::SessionUpdate::AgentMessageChunk(c) => match &c.content {
+                        s::ContentBlock::Text(t) => Some(t.text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(chunks, [" \n", "STAR851 "]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let next: Value = serde_json::from_str(&requests[1]).unwrap();
+    assert!(!next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "assistant"));
+}
+
 /// The opt-in before_stop hook runs in the shared engine: through ACP a blocked
 /// check is a protocol error (never an `end_turn`), after a same-session continue.
 #[tokio::test(flavor = "multi_thread")]

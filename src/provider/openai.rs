@@ -955,8 +955,12 @@ async fn read_sse_inner(
             },
         });
     }
-    for (start, end) in content_fragments {
-        on_text(&content[start..end]);
+    // A blank answer must not appear as a successful message in the editor.
+    // Decide on the complete reply so whitespace within a real answer survives.
+    if !tool_calls.is_empty() || !content.trim().is_empty() {
+        for (start, end) in content_fragments {
+            on_text(&content[start..end]);
+        }
     }
     Ok(ModelResponse {
         content: (!content.is_empty()).then_some(content),

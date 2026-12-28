@@ -108,6 +108,77 @@ async fn streamed_text_and_tool_call_fragments_are_assembled_and_deltas_emitted(
     assert!(req0.contains("\"stream\":true"), "{req0}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_final_replies_fail_cli_without_retry_or_reasoning_leak() {
+    for stream in [false, true] {
+        for content in [json!(null), json!(""), json!(" \t\n\u{2003}")] {
+            let message = json!({"role":"assistant","content":content,
+                "reasoning_content":"private reasoning","tool_calls":[]});
+            let usage = json!({"prompt_tokens":19,"completion_tokens":5,
+                "completion_tokens_details":{"reasoning_tokens":4}});
+            let body = if stream {
+                sse(&[
+                    chunk(message, Some("stop")),
+                    json!({"choices":[],"usage":usage}),
+                ])
+            } else {
+                json!({"model":"fake-served","usage":usage,
+                    "choices":[{"message":message,"finish_reason":"stop"}]})
+                .to_string()
+            };
+            let srv = start(vec![ok(body), ok(text_body("unexpected retry"))]).await;
+            let d = tempfile::tempdir().unwrap();
+            let mut s = Setup::new(d.path(), &srv.url);
+            if stream {
+                s.provider_extra = "stream = true";
+                s.limits = "retry_interrupted_stream = true";
+            }
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+                .env_clear()
+                .env("HOME", s.home())
+                .arg("--config")
+                .arg(s.config_path())
+                .arg("--home")
+                .arg(s.home())
+                .args(["run", "Give the code"])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(3), "{stdout}");
+            assert_eq!(srv.requests.lock().unwrap().len(), 1);
+            let events: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let end = events.last().unwrap();
+            assert_eq!(end["status"], "failed");
+            assert!(end["final_text"].is_null());
+            assert_eq!(end["provider_failure"]["stage"], "response_validation");
+            assert_eq!(end["provider_failure"]["kind"], "malformed_response");
+            assert_eq!(end["provider_failure"]["stream_requested"], stream);
+            assert!(!events.iter().any(|e| matches!(
+                e["type"].as_str(),
+                Some("assistant_delta" | "assistant_message" | "provider_stream_retry")
+            )));
+            let raw = std::fs::read_to_string(s.session_path(end["session_id"].as_str().unwrap()))
+                .unwrap();
+            let rows: Vec<serde_json::Value> = raw
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(!stdout.contains("private reasoning") && !raw.contains("private reasoning"));
+            assert!(!rows.iter().any(|r| r["kind"] == "assistant_message"));
+            let usage = rows.iter().find(|r| r["kind"] == "model_usage").unwrap();
+            assert_eq!(usage["completion_tokens"], 5);
+            assert_eq!(usage["details"]["reasoning_output_tokens"], 4);
+            assert_eq!(
+                rows.last().unwrap()["provider_failure"]["request_ordinal"],
+                1
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_stream_that_ends_early_fails_the_run_without_executing_partial_tool_calls() {
     let d = tempfile::tempdir().unwrap();

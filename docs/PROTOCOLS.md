@@ -20,6 +20,14 @@ features have their own limits below. For terminal setup, start with the
 
 ## Model providers
 
+An ordinary turn needs a nonblank answer or a tool call. If the model stops
+with neither, Harness records reported usage and fails the turn with
+`malformed_response`. The CLI exits with code 3 and ACP returns a prompt
+error. Harness skips the completion checker and does not retry. Inspect any
+earlier tool effects with `show SESSION_ID` before submitting a new prompt.
+An empty reply at the generation limit still reports `max_tokens`. Goals
+pause on inconclusive replies.
+
 ### Chat Completions (default)
 
 Chat Completions is the default. Set the provider base URL and model explicitly.

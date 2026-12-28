@@ -227,6 +227,39 @@ fn decisions(j: &[Value]) -> Vec<String> {
 const WRITE: &str = r#"{"path":"a.txt","content":"one"}"#;
 
 #[tokio::test]
+async fn empty_final_reply_after_a_write_does_not_request_a_checker_or_repeat_the_write() {
+    let f = fx(
+        "",
+        "",
+        vec![
+            tool("write_file", WRITE),
+            text(" \n"),
+            complete_citing_tools(),
+        ],
+    );
+    let out = f.run("write a.txt", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert_eq!(f.calls(), 2);
+    assert_eq!(
+        std::fs::read_to_string(f.ws().join("a.txt")).unwrap(),
+        "one"
+    );
+    let journal = f.journal(&out.session_id);
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|r| r["kind"] == "tool_attempt")
+            .count(),
+        1
+    );
+    assert!(decisions(&journal).is_empty());
+    assert_eq!(
+        journal.last().unwrap()["provider_failure"]["request_ordinal"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn complete_finalizes_once_with_cited_evidence_and_no_recursion() {
     let f = fx(
         "",
