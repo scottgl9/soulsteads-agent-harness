@@ -191,9 +191,9 @@ Each file is exchanged individually. If a write fails or is canceled, a
 previous file may already have changed. Inspect the recovery ID in the
 result, or run `workspace-edit recover` to list IDs after an interruption.
 The report compares current files against the recorded versions. It shows
-the nearby `.harness-edit-*` copies that retained the displaced inodes,
-including data from concurrent writers whose files were exchanged. These
-copies also allow recovery when a writer still held the former file open.
+the nearby `.harness-edit-*` copies. They can contain staged data from an
+interrupted write, the displaced file, or a concurrent writer's data.
+These copies also allow recovery when a writer still held the former file open.
 After reviewing both versions and closing active editors, you can remove
 those copies. `recover EDIT_ID --original PATH` prints the reviewed original
 as a JSON string. Recovery inspection reads files and never replaces them.

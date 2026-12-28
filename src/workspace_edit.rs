@@ -459,6 +459,57 @@ enum Replacement {
     Uncertain(String),
 }
 
+fn stage_file(parent: &Dir, temporary: &OsStr, file: &FileEdit) -> io::Result<File> {
+    let mut staged = parent.open_file(
+        Path::new(temporary),
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+        None,
+    )?;
+    staged.write_all(file.after.as_bytes())?;
+    if staged.metadata()?.gid() != file.stamp.gid {
+        // SAFETY: valid descriptor; -1 keeps the creator's uid.
+        if unsafe { libc::fchown(staged.as_raw_fd(), !0, file.stamp.gid as libc::gid_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    staged.set_permissions(Permissions::from_mode(file.stamp.mode & 0o777))?;
+    if attributes(&staged)? {
+        return Err(refuse(
+            "The temporary file inherited unsupported extended attributes",
+        ));
+    }
+    staged.sync_all()?;
+    Ok(staged)
+}
+
+fn swap_staged(
+    review: &Review,
+    file: &FileEdit,
+    parent: &Dir,
+    target: &OsStr,
+    temporary: &OsStr,
+    staged: &File,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(refuse("Cancelled before replacing this file"));
+    }
+    check_file(&review.current_base()?, file)?;
+    let (current, stamp) = open_owned(parent, temporary, file.stamp.device)?;
+    if Stamp::new(&staged.metadata()?) != stamp
+        || load_file(&current, &stamp, file.after.len())? != file.after
+    {
+        return Err(refuse(
+            "The staged file changed. Inspect the recovery copies before reviewing again.",
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(refuse("Cancelled before replacing this file"));
+    }
+    parent.exchange(temporary, target)
+}
+
 fn apply_file(
     review: &Review,
     file: &FileEdit,
@@ -471,40 +522,10 @@ fn apply_file(
         return Err(refuse("file is in use by another reviewed edit"));
     }
     let temporary = OsStr::new(name);
-    let mut staged = parent.open_file(
-        Path::new(temporary),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        0o600,
-        None,
-    )?;
-    let prep = (|| {
-        staged.write_all(file.after.as_bytes())?;
-        if staged.metadata()?.gid() != file.stamp.gid {
-            // SAFETY: valid descriptor; -1 keeps the creator's uid.
-            if unsafe { libc::fchown(staged.as_raw_fd(), !0, file.stamp.gid as libc::gid_t) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        staged.set_permissions(Permissions::from_mode(file.stamp.mode & 0o777))?;
-        if attributes(&staged)? {
-            return Err(refuse(
-                "The temporary file inherited unsupported extended attributes",
-            ));
-        }
-        staged.sync_all()?;
-        if cancel.is_cancelled() {
-            return Err(refuse("cancelled before replacing this file"));
-        }
-        check_file(&review.current_base()?, file)?;
-        if cancel.is_cancelled() {
-            return Err(refuse("Cancelled before replacing this file"));
-        }
-        parent.exchange(temporary, target)
-    })();
-    if let Err(error) = prep {
-        let _ = parent.unlink(Path::new(""), temporary);
-        return Err(error);
-    }
+    // Preserve this recovery name on errors as well. A concurrent writer
+    // may have replaced it, and unlink has no conditional-inode variant.
+    let staged = stage_file(&parent, temporary, file)?;
+    swap_staged(review, file, &parent, target, temporary, &staged, cancel)?;
     if let Err(error) = parent.sync(Path::new("")) {
         return Ok(Replacement::Uncertain(format!(
             "{error}. Inspect {name} in this file's directory."
@@ -765,6 +786,55 @@ mod tests {
             inspect(&home, &report.recovery, Some("a.txt")).unwrap(),
             "apple\n"
         );
+    }
+
+    #[test]
+    fn pre_exchange_refusal_preserves_the_other_writers_temporary_file() {
+        for stale_target in [false, true] {
+            let (_temp, root, _) = fixtures();
+            let review = plan(&root);
+            let file = &review.files[0];
+            let (parent, target, _opened) =
+                check_file(&review.current_base().unwrap(), file).unwrap();
+            let name = temporary(Uuid::new_v4(), 0);
+            let temporary = OsStr::new(&name);
+            let staged_path = root.join(&name);
+            let moved = root.join("relocated-stage.txt");
+            let staged = stage_file(&parent, temporary, file).unwrap();
+            std::fs::rename(&staged_path, &moved).unwrap();
+            std::fs::write(&staged_path, "a different writer's temporary contents").unwrap();
+            if stale_target {
+                std::fs::write(root.join(target), "another target version").unwrap();
+            }
+            let error = swap_staged(
+                &review,
+                file,
+                &parent,
+                target,
+                temporary,
+                &staged,
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(if stale_target {
+                "The file changed"
+            } else {
+                "The staged file changed"
+            }));
+            assert_eq!(
+                std::fs::read_to_string(staged_path).unwrap(),
+                "a different writer's temporary contents"
+            );
+            assert_eq!(std::fs::read_to_string(moved).unwrap(), "pear\n");
+            assert_eq!(
+                std::fs::read_to_string(root.join(target)).unwrap(),
+                if stale_target {
+                    "another target version"
+                } else {
+                    "apple\n"
+                }
+            );
+        }
     }
 
     #[test]
