@@ -30,7 +30,7 @@ use crate::journal::{
 };
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
 use crate::provider::{Message, ModelRequest, ModelResponse, Provider, ToolCall};
-use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
+use crate::tools::{Effect, Tool, ToolError, ToolOutput, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -4848,6 +4848,53 @@ impl Engine {
             self.append_result(ctx, messages, &cr, "denied", &reason, false)?;
             return Ok(None);
         }
+        let mut reviewed_edit = None;
+        if call.name == crate::workspace_edit::TOOL && mode != ApprovalMode::Deny {
+            if let Some(editor) = ctx.registry.workspace_edit() {
+                let prepare = editor.clone();
+                let arguments = call.arguments.clone();
+                let stop = cancel.child_token();
+                let _cancel_prepare = stop.clone().drop_guard();
+                let worker =
+                    tokio::task::spawn_blocking(move || prepare.preview(&arguments, &stop));
+                match guarded(worker, cancel, deadline).await {
+                    Ok(Ok(Ok(review))) => reviewed_edit = Some((editor, review)),
+                    Ok(Ok(Err(error))) => {
+                        self.append_result(
+                            ctx,
+                            messages,
+                            &cr,
+                            "error",
+                            &format!("Cannot review edit: {error}"),
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                    Ok(Err(_)) => {
+                        self.append_result(
+                            ctx,
+                            messages,
+                            &cr,
+                            "error",
+                            "Edit review worker failed; no files were changed",
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                    Err(stop) => {
+                        self.append_result(
+                            ctx,
+                            messages,
+                            &cr,
+                            "cancelled",
+                            "Edit review stopped before approval",
+                            false,
+                        )?;
+                        return Ok(Some((stop_status(stop), stop_reason(stop))));
+                    }
+                }
+            }
+        }
         // ---- approval: decided and journaled BEFORE the attempt/effect ----
         if mode != ApprovalMode::Allow {
             let (decision, source, reason): (&str, String, Option<String>) = match mode {
@@ -4872,9 +4919,24 @@ impl Engine {
                         attempt_id: attempt_id.into(),
                         call_id: call.id.clone(),
                         tool: call.name.clone(),
-                        arguments: args.clone(),
+                        arguments: reviewed_edit.as_ref().map_or_else(|| args.clone(), |(_, review)| {
+                            serde_json::json!({"files": review.changes(), "note": "Review exact changes. Files are replaced individually and a local recovery record is kept."})
+                        }),
                         effect,
                     };
+                    if reviewed_edit.is_some()
+                        && crate::interactive::approval_details(&areq).is_err()
+                    {
+                        self.append_result(
+                            ctx,
+                            messages,
+                            &cr,
+                            "denied",
+                            "Review is too large to display in full; split the edit",
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
                     if self.record_approval_waits {
                         // Metadata only. This is not an effect attempt and
                         // does not change which approver can decide it.
@@ -4904,6 +4966,15 @@ impl Engine {
                                 false,
                             )?;
                             return Ok(Some((st, why)));
+                        }
+                        Ok(ApprovalDecision::Allow { source })
+                            if reviewed_edit.is_some() && source == "cli_flag_approve_ask" =>
+                        {
+                            (
+                                "deny",
+                                source,
+                                Some("edit_files requires approval of the specific review".into()),
+                            )
                         }
                         Ok(ApprovalDecision::Allow { source }) => ("allow", source, None),
                         Ok(ApprovalDecision::Deny { source, reason }) => {
@@ -5045,7 +5116,51 @@ impl Engine {
         // Delegation owns an awaited child Engine. Do not drop that child on
         // parent cancellation: its own guards share this token/deadline and
         // close the child journal before the parent records the joined result.
-        let finished = if let Some(batch) = batch {
+        let finished = if let Some((editor, review)) = reviewed_edit {
+            let scope = cancel.child_token();
+            let _cancel_on_drop = scope.clone().drop_guard();
+            let stop = scope.clone();
+            let mut worker = tokio::task::spawn_blocking(move || editor.apply(review, &stop));
+            let (result, stopped) = match guarded(&mut worker, cancel, deadline).await {
+                Ok(result) => (result, None),
+                Err(reason) => {
+                    scope.cancel();
+                    (worker.await, Some(reason))
+                }
+            };
+            let completed = match result {
+                Ok(Ok(report)) => {
+                    let json = serde_json::to_string(&report).expect("edit result serializes");
+                    if report.status == "applied" {
+                        Ok(ToolOutput { text: json })
+                    } else {
+                        Err(ToolError::Failed(json))
+                    }
+                }
+                Ok(Err(error)) => Err(ToolError::Failed(error.to_string())),
+                Err(_) => Err(ToolError::Interrupted(
+                    "Edit worker failed; inspect workspace-edit recovery records".into(),
+                )),
+            };
+            if let Some(reason) = stopped {
+                match completed {
+                    Err(ToolError::Interrupted(_)) => Err(reason),
+                    outcome => {
+                        let text = match outcome {
+                            Ok(output) => output.text,
+                            Err(ToolError::Failed(detail)) => detail,
+                            _ => unreachable!("edit outcomes are bounded"),
+                        };
+                        let (text, truncated) =
+                            truncate_utf8(&text, self.policy.limits.tool_output_max_bytes);
+                        self.append_result(ctx, messages, &cr, "cancelled", &text, truncated)?;
+                        return Ok(Some((stop_status(reason), stop_reason(reason))));
+                    }
+                }
+            } else {
+                Ok(completed)
+            }
+        } else if let Some(batch) = batch {
             let scope = cancel.child_token();
             let _cancel_on_drop = scope.clone().drop_guard();
             let joined = {

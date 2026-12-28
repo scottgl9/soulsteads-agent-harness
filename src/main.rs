@@ -221,7 +221,41 @@ enum WorkspaceCheckpointCmd {
 }
 
 #[derive(Subcommand)]
+enum WorkspaceEditCmd {
+    /// Inspect exact replacements and print a confirmation code.
+    Preview {
+        /// JSON edit request file, or - for stdin.
+        #[arg(long)]
+        edits: PathBuf,
+        /// Narrow the configured workspace to this directory.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Apply the exact review. Any changed input requires another preview.
+    Apply {
+        #[arg(long)]
+        edits: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        confirm: String,
+    },
+    /// List recovery records or compare one against the workspace.
+    Recover {
+        id: Option<String>,
+        /// Print this reviewed path's original text as a JSON string.
+        #[arg(long, requires = "id")]
+        original: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Review exact replacements across existing workspace files.
+    WorkspaceEdit {
+        #[command(subcommand)]
+        cmd: WorkspaceEditCmd,
+    },
     /// Configure terminal display preferences or review their storage.
     Settings {
         #[command(subcommand)]
@@ -1013,6 +1047,15 @@ async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), Harnes
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = cli.home.clone().unwrap_or_else(|| default_home(cli.system));
+    if let Cmd::WorkspaceEdit {
+        cmd: WorkspaceEditCmd::Recover { id, original },
+    } = &cli.cmd
+    {
+        return edit_output(id.as_ref().map_or_else(
+            || soulsteads_harness::workspace_edit::list_recovery(&home),
+            |id| soulsteads_harness::workspace_edit::inspect(&home, id, original.as_deref()),
+        ));
+    }
     if let Cmd::Settings { cmd } = &cli.cmd {
         return match settings_storage::execute(&home, cmd).await {
             Ok(text) => {
@@ -1275,6 +1318,7 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
+        Cmd::WorkspaceEdit { cmd } => execute_workspace_edit(&loaded, &home, cmd).await,
         Cmd::Settings { .. }
         | Cmd::Plugin { .. }
         | Cmd::WorkspaceCheckpoint { .. }
@@ -2708,6 +2752,82 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         },
     }
+}
+
+fn edit_output(result: std::io::Result<serde_json::Value>) -> ExitCode {
+    match result {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).expect("edit output serializes")
+            );
+            if value["status"] == "incomplete" {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "Workspace edit: {}",
+                terminal_safe(&error.to_string(), false)
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn execute_workspace_edit(
+    loaded: &soulsteads_harness::config::Loaded,
+    home: &std::path::Path,
+    command: WorkspaceEditCmd,
+) -> ExitCode {
+    use soulsteads_harness::workspace_edit;
+    let result = async {
+        let (edits, workspace, confirm) = match command {
+            WorkspaceEditCmd::Preview { edits, workspace } => (edits, workspace, None),
+            WorkspaceEditCmd::Apply { edits, workspace, confirm } => (edits, workspace, Some(confirm)),
+            WorkspaceEditCmd::Recover { .. } => unreachable!("handled without the agent config"),
+        };
+        let policy = soulsteads_harness::policy::Policy::new(&loaded.config.grants, &loaded.config.limits);
+        policy.authorize_tool(workspace_edit::TOOL).map_err(std::io::Error::other)?;
+        if policy.approval_mode(workspace_edit::TOOL) == soulsteads_harness::policy::ApprovalMode::Deny
+            || matches!(loaded.config.hooks.before_tool.mutating, Some(soulsteads_harness::config::ApprovalFloor::Deny))
+        {
+            return Err(std::io::Error::other("edit_files is denied by operator policy"));
+        }
+        let allowed = loaded.config.grants.workspace.as_deref().ok_or_else(|| std::io::Error::other("edit_files requires grants.workspace"))?;
+        let workspace = soulsteads_harness::permitted_workspace(loaded, workspace.as_deref().unwrap_or(allowed))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        soulsteads_harness::check_workspace_edit_authority(loaded, home, &workspace)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let request = if edits == std::path::Path::new("-") {
+            workspace_edit::read_edits(std::io::stdin().lock())?
+        } else {
+            workspace_edit::read_edits(std::fs::File::open(edits)?)?
+        };
+        let cancel = CancellationToken::new();
+        let review = workspace_edit::preview(&workspace, request, loaded.config.limits.max_write_bytes, &cancel)?;
+        let receipt = review.receipt()?;
+        if let Some(expected) = confirm {
+            if expected != receipt { return Err(std::io::Error::other("The files or edit request changed. Preview again.")); }
+            let home = home.to_owned();
+            let stop = cancel.clone();
+            let mut worker = tokio::task::spawn_blocking(move || workspace_edit::apply(&home, review, &stop));
+            let report = tokio::select! {
+                report = &mut worker => report,
+                _ = tokio::signal::ctrl_c() => {
+                    cancel.cancel();
+                    worker.await
+                }
+            }.map_err(std::io::Error::other)??;
+            Ok(serde_json::to_value(report)?)
+        } else {
+            Ok(serde_json::json!({"status": "review", "workspace": workspace, "confirmation": receipt,
+                "files": review.changes(), "next": "Use workspace-edit apply with the same request and --confirm."}))
+        }
+    }.await;
+    edit_output(result)
 }
 
 fn resolve_child(

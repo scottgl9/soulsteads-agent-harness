@@ -350,6 +350,19 @@ fn build_engine_from(
             }
 
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
+            if cfg
+                .grants
+                .tools
+                .iter()
+                .any(|name| name == workspace_edit::TOOL)
+            {
+                check_workspace_edit_authority(loaded, home, ws.root())?;
+                reg.register_workspace_edit(Arc::new(workspace_edit::Tool::new(
+                    ws.clone(),
+                    home.to_path_buf(),
+                    cfg.limits.max_write_bytes,
+                )));
+            }
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
                 // One validated runner: the synchronous tool and background
@@ -704,6 +717,21 @@ fn workspace_overlaps_home(workspace: &Path, home: &Path) -> bool {
         .any(|path| path.starts_with(workspace) || workspace.starts_with(path))
 }
 
+pub fn check_workspace_edit_authority(
+    loaded: &config::Loaded,
+    home: &Path,
+    workspace: &Path,
+) -> Result<(), HarnessError> {
+    if loaded.config.trusted_launch.is_some() || loaded.config.goal.is_some() {
+        return Err(HarnessError::Config(
+            "edit_files is available to ordinary local coding sessions".into(),
+        ));
+    }
+    check_read_batch_authority(loaded, home, workspace, &[]).map_err(|_| HarnessError::Config(
+        "edit_files requires a workspace disjoint from the Harness home and agent control files".into()
+    ))
+}
+
 /// A batch may return source contents from its entire workspace. Keep the
 /// harness's private home, config and other configured control files outside
 /// that scope. The scanner also rejects aliases with multiple hard links.
@@ -941,3 +969,4 @@ fn command_tool(
 }
 
 pub mod workspace_checkpoint;
+pub mod workspace_edit;

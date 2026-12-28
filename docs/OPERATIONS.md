@@ -158,6 +158,48 @@ Grant the tools the task needs:
   mode. There is no shell expansion. Allowlisting a build tool or interpreter
   authorizes the code that program runs.
 
+### Review an edit across existing files
+
+Add `edit_files` to `grants.tools` to let Harness propose a batch of exact
+replacements. The terminal shows each file and line, the text to remove, and
+its replacement. Page Down shows the rest of the review on smaller screens.
+Type `yes` and press Enter to apply that batch, or press Escape to decline.
+Each batch requires its own approval. A stale review stops before the next
+write. Reopen the files and review a fresh edit if the source changed.
+
+The standalone CLI uses the same configured workspace and limits. An edits
+file looks like this:
+
+```json
+{"edits":[{"path":"src/lib.rs","old_string":"old_name","new_string":"new_name"},{"path":"README.md","old_string":"old_name","new_string":"new_name"}]}
+```
+
+```bash
+soulsteads-harness --config agent.toml workspace-edit preview --edits request.json
+soulsteads-harness --config agent.toml workspace-edit apply --edits request.json --confirm REVIEW_CODE
+soulsteads-harness workspace-edit recover EDIT_ID
+```
+
+Use the same `--home` for all three commands. The request also accepts `-`
+for stdin. The review permits one unique exact replacement per file, up to
+eight existing workspace files and 2 MiB of file contents. The configured
+write limit still applies to each file. Paths through symlinks, hard-linked
+files, mounted files, `.git`, and special file metadata are refused. The
+workspace must sit outside the private Harness home and its control files.
+
+Each file is exchanged individually. If a write fails or is canceled, a
+previous file may already have changed. Inspect the recovery ID in the
+result, or run `workspace-edit recover` to list IDs after an interruption.
+The report compares current files against the recorded versions. It shows
+the nearby `.harness-edit-*` copies that retained the displaced inodes,
+including data from concurrent writers whose files were exchanged. These
+copies also allow recovery when a writer still held the former file open.
+After reviewing both versions and closing active editors, you can remove
+those copies. `recover EDIT_ID --original PATH` prints the reviewed original
+as a JSON string. Recovery inspection reads files and never replaces them.
+
+### Allow a specific command
+
 For example, with `run_command` in the tool grant:
 
 ```toml

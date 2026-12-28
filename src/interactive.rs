@@ -82,6 +82,11 @@ fn one_line(s: &str, max: usize) -> String {
 pub fn args_summary(name: &str, args: &Value) -> String {
     let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
     let main = match name {
+        crate::workspace_edit::TOOL => args
+            .get("files")
+            .or_else(|| args.get("edits"))
+            .and_then(Value::as_array)
+            .map(|files| format!("{} files", files.len())),
         "run_command" => args.get("argv").and_then(Value::as_array).map(|a| {
             a.iter()
                 .map(|x| x.as_str().unwrap_or("?").to_string())
@@ -100,6 +105,11 @@ pub fn args_summary(name: &str, args: &Value) -> String {
 /// flag of the result (cut at `tool_output_max_bytes`), never inferred from
 /// the text.
 pub fn tool_result_line(name: &str, status: &str, output: &str, truncated: bool) -> Option<String> {
+    if name == crate::workspace_edit::TOOL && !truncated {
+        if let Some(review) = workspace_edit_result(output) {
+            return Some(format!("[result] {name} {status}\n{review}"));
+        }
+    }
     (status != "denied").then(|| {
         format!(
             "[result] {name} {status}{}: {}",
@@ -111,6 +121,25 @@ pub fn tool_result_line(name: &str, status: &str, output: &str, truncated: bool)
             result_summary(name, output)
         )
     })
+}
+
+pub fn workspace_edit_result(output: &str) -> Option<String> {
+    let result: Value =
+        serde_json::from_str(output.strip_prefix("ERROR: ").unwrap_or(output)).ok()?;
+    let id = result["recovery"].as_str()?;
+    let files = result["files"].as_array()?;
+    let mut text = format!("Workspace edit · recovery {id}");
+    for file in files {
+        text.push_str(&format!(
+            "\n  {} · {}",
+            file["path"].as_str()?,
+            file["status"].as_str()?
+        ));
+        if let Some(detail) = file["detail"].as_str() {
+            text.push_str(&format!(" · {detail}"));
+        }
+    }
+    Some(terminal_safe(&text, true))
 }
 
 /// Bound on the tool rows `show --human` prints per run (the JSON lists all).
@@ -520,8 +549,22 @@ pub const MAX_APPROVAL_DISPLAY: usize = 8192;
 /// JSON: every `run_command` argv element on its own line, escapes visible),
 /// or the reason it cannot be shown in full.
 pub fn approval_details(req: &ApprovalRequest) -> Result<String, String> {
-    let pretty =
-        serde_json::to_string_pretty(&req.arguments).unwrap_or_else(|_| req.arguments.to_string());
+    let pretty = if req.tool == crate::workspace_edit::TOOL {
+        let files = req.arguments["files"]
+            .as_array()
+            .ok_or("The edit review is unavailable")?;
+        let mut text =
+            String::from("Files are replaced individually. Recovery is saved locally.\n");
+        for file in files {
+            text.push_str(&format!(
+                "\n{} · line {}\n- {}\n+ {}\n",
+                file["path"], file["line"], file["old_string"], file["new_string"]
+            ));
+        }
+        text
+    } else {
+        serde_json::to_string_pretty(&req.arguments).unwrap_or_else(|_| req.arguments.to_string())
+    };
     let shown = terminal_safe(&pretty, true);
     let n = shown.chars().count();
     if n > MAX_APPROVAL_DISPLAY {
@@ -540,7 +583,7 @@ pub fn approval_details(req: &ApprovalRequest) -> Result<String, String> {
 /// the rest of a pasted block) is counted and DISCARDED, and only then is the
 /// question written and an answer read. Failure to establish that boundary
 /// (not a terminal, drain/flush error) denies (fail closed).
-fn ask_tty(details: &str, stop: &AtomicBool, chat: bool) -> Answer {
+fn ask_tty(details: &str, stop: &AtomicBool, chat: bool, allow_always: bool) -> Answer {
     use std::os::fd::AsRawFd;
     let mut tty = match std::fs::OpenOptions::new()
         .read(true)
@@ -587,7 +630,12 @@ fn ask_tty(details: &str, stop: &AtomicBool, chat: bool) -> Answer {
     if chat {
         let _ = tty.write_all(b"  type /stop to cancel the turn\n");
     }
-    let _ = tty.write_all(b"  allow? [y]es / [N]o / [a]lways for this tool in this session: ");
+    let hint: &[u8] = if allow_always {
+        b"  allow? [y]es / [N]o / [a]lways for this tool in this session: "
+    } else {
+        b"  apply this review? [y]es / [N]o: "
+    };
+    let _ = tty.write_all(hint);
     let _ = tty.flush();
     let mut line = Vec::new();
     loop {
@@ -625,7 +673,7 @@ fn ask_tty(details: &str, stop: &AtomicBool, chat: bool) -> Answer {
         .as_str()
     {
         "y" | "yes" => Answer::Yes,
-        "a" | "always" => Answer::Always,
+        "a" | "always" if allow_always => Answer::Always,
         _ => Answer::No,
     }
 }
@@ -633,7 +681,8 @@ fn ask_tty(details: &str, stop: &AtomicBool, chat: bool) -> Answer {
 #[async_trait]
 impl Approver for TtyApprover {
     async fn approve(&self, req: &ApprovalRequest, cancel: &CancellationToken) -> ApprovalDecision {
-        if self.always.lock().unwrap().contains(&req.tool) {
+        let allow_always = req.tool != crate::workspace_edit::TOOL;
+        if allow_always && self.always.lock().unwrap().contains(&req.tool) {
             return ApprovalDecision::Allow {
                 source: "tty_always".into(),
             };
@@ -661,7 +710,7 @@ impl Approver for TtyApprover {
         let gate = self.chat_input_gate.clone();
         let h = tokio::task::spawn_blocking(move || {
             let _reader = gate.as_ref().map(|g| g.lock().unwrap());
-            ask_tty(&details, &s2, gate.is_some())
+            ask_tty(&details, &s2, gate.is_some(), allow_always)
         });
         let ans = tokio::select! {
             r = h => r.unwrap_or(Answer::NoTty("approval prompt failed".into())),

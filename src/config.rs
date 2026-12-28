@@ -11,6 +11,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "write_file",
     "list_dir",
     "edit_file",
+    crate::workspace_edit::TOOL,
     "search_files",
     crate::tools::READ_BATCH,
     "run_command",
@@ -1421,7 +1422,8 @@ pub struct Grants {
     pub tools: Vec<String>,
     /// Per-tool approval mode (`allow` | `ask` | `deny`). Unlisted granted
     /// tools default to `allow`. `ask` needs an approver (ACP client or the
-    /// CLI `--approve-ask` flag); with none it is denied.
+    /// CLI `--approve-ask` flag); with none it is denied. `edit_files` always
+    /// requires individual approval even if configured as `allow`.
     #[serde(default)]
     pub approval: std::collections::BTreeMap<String, crate::policy::ApprovalMode>,
 }

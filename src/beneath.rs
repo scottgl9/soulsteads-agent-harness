@@ -369,6 +369,38 @@ impl Dir {
         }
     }
 
+    /// Exchange two entries in this held directory, keeping each inode named.
+    pub(crate) fn exchange(&self, left: &OsStr, right: &OsStr) -> io::Result<()> {
+        let (left, right) = (cname(left)?, cname(right)?);
+        // SAFETY: this descriptor and both NUL-terminated names remain live.
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                self.as_raw_fd(),
+                left.as_ptr(),
+                self.as_raw_fd(),
+                right.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        // SAFETY: this descriptor and both NUL-terminated names remain live.
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                self.as_raw_fd(),
+                left.as_ptr(),
+                self.as_raw_fd(),
+                right.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Remove the single non-directory name `name` directly in `dir` (never
     /// follows a symlink; a symlink itself is just unlinked).
     pub fn unlink(&self, dir: &Path, name: &OsStr) -> io::Result<()> {

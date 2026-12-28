@@ -247,7 +247,7 @@ fn text_block(t: impl Into<String>) -> s::ContentBlock {
 fn tool_kind(name: &str) -> s::ToolKind {
     match name {
         "read_file" | "list_dir" | "skill_activate" | "skill_read" => s::ToolKind::Read,
-        "write_file" | "edit_file" => s::ToolKind::Edit,
+        "write_file" | "edit_file" | crate::workspace_edit::TOOL => s::ToolKind::Edit,
         "search_files" => s::ToolKind::Search,
         "run_command" => s::ToolKind::Execute,
         _ => s::ToolKind::Other,

@@ -154,6 +154,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "Leave chat"),
 ];
 struct Approval {
+    title: &'static str,
     detail: String,
     response: oneshot::Sender<bool>,
     scroll: u16,
@@ -977,8 +978,7 @@ impl State {
                 approval_visible = height > 0;
                 a.at_end = approval_visible && a.scroll == limit;
                 frame.render_widget(
-                    p.scroll((a.scroll, 0))
-                        .block(block(" Approval required ", AMBER)),
+                    p.scroll((a.scroll, 0)).block(block(a.title, AMBER)),
                     details,
                 );
                 let prompt = if a.at_end {
@@ -1240,8 +1240,24 @@ impl EventSink for View {
                 }
             }
             Event::ToolResult {
-                call_id, status, ..
-            } => t.tool(call_id, status),
+                call_id,
+                name,
+                status,
+                output,
+                truncated,
+                ..
+            } => {
+                t.tool(call_id, status);
+                if name == soulsteads_harness::workspace_edit::TOOL {
+                    let details = if *truncated {
+                        "Edit result reached the output limit. Use workspace-edit recover for the full result.".into()
+                    } else {
+                        soulsteads_harness::interactive::workspace_edit_result(output)
+                            .unwrap_or_else(|| safe(output, 1024, true))
+                    };
+                    s.push_notice(&details);
+                }
+            }
             Event::ToolDenied { call_id, .. } => t.tool(call_id, "denied"),
             Event::ToolInterrupted { call_id, .. } => {
                 t.tool(call_id, "interrupted · effect unknown")
@@ -1315,6 +1331,11 @@ impl Approver for View {
                 return deny("interactive approval unavailable".into());
             }
             s.approval = Some(Approval {
+                title: if req.tool == soulsteads_harness::workspace_edit::TOOL {
+                    " Review workspace edits "
+                } else {
+                    " Approval required "
+                },
                 detail: format!(
                     "{}\nEffect: {}\n\nComplete arguments\n{}",
                     safe(&req.tool, 200, false),

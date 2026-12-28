@@ -115,10 +115,20 @@ impl std::ops::DerefMut for PtyChild {
 
 impl Drop for PtyChild {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
         }
+        // SAFETY: try_wait has not reaped our child, so the PID is still ours.
+        unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            if self.0.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -385,6 +395,24 @@ fn finish(mut child: PtyChild, secs: u64) -> (Option<i32>, String) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_pty_fixture_reaps_its_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    let pid = child.id() as libc::pid_t;
+    drop(child);
+    // SAFETY: null signal checks existence and does not change the target.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1703,4 +1731,90 @@ async fn tui_startup_admits_ready_stop_before_dispatching_first_prompt() {
         assert_eq!(finish(child, 10).0, Some(4), "session: {session:?}");
         assert!(srv.requests.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let arguments = r#"{"edits":[{"path":"a.txt","old_string":"apple","new_string":"pear"},{"path":"b.txt","old_string":"berry","new_string":"plum"}]}"#;
+    let srv = start(vec![
+        ok(calls_body(&[("declined", "edit_files", arguments)])),
+        ok(text_body("Declined round complete")),
+        ok(calls_body(&[("stale", "edit_files", arguments)])),
+        ok(text_body("Stale round complete")),
+        ok(calls_body(&[("fresh", "edit_files", arguments)])),
+        ok(text_body("Fresh round complete")),
+    ])
+    .await;
+    let mut s = Setup::new(temp.path(), &srv.url);
+    s.tools = &["edit_files"];
+    let root = s.workspace();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "apple\n").unwrap();
+    std::fs::write(&b, "berry\n").unwrap();
+    std::fs::write(root.join("untouched"), "unchanged").unwrap();
+    let cfg = s.config_path();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &cfg, &s.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.resize(52, 16);
+    pty.type_bytes(b"request edit once\r");
+    assert!(pty.wait_for_rendered("Review workspace edits", 5));
+    assert!(pty.wait_for_rendered("a.txt", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Declined round complete", 5));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "apple\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "berry\n");
+    assert!(!s.home().join("workspace-edits").exists());
+    pty.type_bytes(b"request edit again\r");
+    assert!(pty.wait_for_rendered("Review workspace edits", 5));
+    std::fs::write(&b, "berry\nconcurrent edit\n").unwrap();
+    for _ in 0..20 {
+        if pty.rendered_text().contains("Type yes") {
+            break;
+        }
+        pty.type_bytes(b"\x1b[6~");
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    assert!(pty.wait_for_rendered("Type yes", 5));
+    pty.type_bytes(b"yes\r");
+    assert!(pty.wait_for_rendered("Stale round complete", 5));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "apple\n");
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "berry\nconcurrent edit\n"
+    );
+    assert!(!s.home().join("workspace-edits").exists());
+    pty.resize(112, 26);
+    pty.type_bytes(b"review fresh source\r");
+    assert!(pty.wait_for_rendered("Review workspace edits", 5));
+    assert!(pty.wait_for_rendered("Type yes", 5));
+    pty.type_bytes(b"yes\r");
+    assert!(pty.wait_for_rendered("Fresh round complete", 5));
+    assert!(pty.wait_for_rendered("Workspace edit", 5));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "pear\n");
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "plum\nconcurrent edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("untouched")).unwrap(),
+        "unchanged"
+    );
+    let journals = std::fs::read_dir(s.home().join("agents/tester/sessions"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .collect::<Vec<_>>();
+    assert_eq!(journals.len(), 1);
+    let records = std::fs::read_to_string(journals[0].path()).unwrap();
+    let effects = records
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "tool_attempt" && record["name"] == "edit_files")
+        .count();
+    assert_eq!(effects, 2);
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
 }

@@ -122,6 +122,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     read_batch: Option<Arc<ReadBatch>>,
+    workspace_edit: Option<Arc<crate::workspace_edit::Tool>>,
     local_memory: Option<local_memory::LocalMemory>,
     a2a_reads: Vec<crate::a2a::TaskTool>,
     deferred: std::collections::BTreeSet<String>,
@@ -198,6 +199,15 @@ impl ToolRegistry {
 
     pub(crate) fn read_batch(&self) -> Option<Arc<ReadBatch>> {
         self.read_batch.clone()
+    }
+
+    pub(crate) fn register_workspace_edit(&mut self, tool: Arc<crate::workspace_edit::Tool>) {
+        self.register(tool.clone());
+        self.workspace_edit = Some(tool);
+    }
+
+    pub(crate) fn workspace_edit(&self) -> Option<Arc<crate::workspace_edit::Tool>> {
+        self.workspace_edit.clone()
     }
 
     /// Restrict command discovery to the hook's explicit subset; execution

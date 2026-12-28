@@ -88,7 +88,12 @@ impl Policy {
             Some(ApprovalFloor::Ask) => ApprovalMode::Ask,
             Some(ApprovalFloor::Deny) => ApprovalMode::Deny,
         };
-        self.approval_mode(name).max(floor)
+        let required = if name == crate::workspace_edit::TOOL {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::Allow
+        };
+        self.approval_mode(name).max(floor).max(required)
     }
 }
 
