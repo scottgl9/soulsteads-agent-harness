@@ -1781,7 +1781,8 @@ async fn numeric_list_task_states_match_named_completed_and_failed_filters() {
 #[tokio::test]
 async fn protojson_return_immediately_snake_case_returns_working_task() {
     let d = tempfile::tempdir().unwrap();
-    let fake = start(vec![slow(text_body("held reply"), 5_000)]).await;
+    let (fake, received, release) =
+        start_with_response_gate(vec![ok(text_body("held reply"))], 0).await;
     let mut s = Setup::new(d.path(), &fake.url);
     let t = start_with(&mut s, "request_timeout_secs = 6").await;
     let params = json!({
@@ -1804,16 +1805,10 @@ async fn protojson_return_immediately_snake_case_returns_working_task() {
             .await
             .unwrap()
     });
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if !fake.requests.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("provider receives the request while SendMessage is pending");
+    tokio::time::timeout(Duration::from_secs(4), received)
+        .await
+        .expect("provider receives the request")
+        .unwrap();
     let receipt = tokio::time::timeout(Duration::from_secs(1), pending)
         .await
         .expect("SendMessage returns before provider release")
@@ -1832,6 +1827,9 @@ async fn protojson_return_immediately_snake_case_returns_working_task() {
         tasks["result"]["tasks"][0]["status"]["state"], "TASK_STATE_WORKING",
         "{tasks}"
     );
+    // Keep the response unavailable through both observations. This tests
+    // non-blocking dispatch independently of how fast the host schedules us.
+    release.send(()).expect("provider is waiting for release");
     let completed = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             let (_, snapshot) = t
@@ -1844,7 +1842,7 @@ async fn protojson_return_immediately_snake_case_returns_working_task() {
         }
     })
     .await
-    .unwrap();
+    .expect("task completes after the provider is released");
     assert_eq!(
         completed["result"]["status"]["state"], "TASK_STATE_COMPLETED",
         "{completed}"
