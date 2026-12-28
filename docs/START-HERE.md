@@ -251,6 +251,14 @@ workspace, a [Hermes project](AGENT-CONTEXT.md#find-a-local-conversation)
 also scopes new local conversations. Conversations without a recorded
 project stay in the unscoped inventory.
 
+### Share a completed conversation
+
+Use [local handoffs](session-handoffs.md) to move reviewed chat between
+installations. The CLI previews `sessions export` and `sessions import`
+before confirmation. Export defaults to metadata. Choose `--include-chat`
+only after deciding to share visible prompts and replies. Import creates a
+new conversation using the receiving profile's project and permissions.
+
 ### Choose a saved model
 
 The terminal header shows the current model and profile filename. Press F7

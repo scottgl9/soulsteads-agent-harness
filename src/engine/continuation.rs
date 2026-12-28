@@ -20,7 +20,7 @@ fn refuse(reason: &str) -> HarnessError {
 
 // An explicit list ensures new authority-bearing record kinds (including
 // pending reviews) are rejected until their transfer rules have been defined.
-fn ordinary(record: &Record) -> bool {
+pub(super) fn ordinary(record: &Record) -> bool {
     match record {
         Record::UserMessage { a2a: None, .. }
         | Record::SessionStarted { acp_cwd: None, .. }

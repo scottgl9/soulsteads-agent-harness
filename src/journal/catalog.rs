@@ -235,6 +235,9 @@ impl SessionStore {
             let title = stored_title
                 .or_else(|| {
                     snapshot.records.iter().find_map(|(_, record)| {
+                        if matches!(record, Record::HandoffImported { .. }) {
+                            return Some("Imported conversation".to_string());
+                        }
                         if let Record::UserMessage { content, .. } = record {
                             let line = content.lines().find(|line| !line.trim().is_empty())?.trim();
                             Some(line[..line.floor_char_boundary(line.len().min(240))].to_string())

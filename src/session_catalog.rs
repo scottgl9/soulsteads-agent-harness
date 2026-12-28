@@ -1,8 +1,9 @@
-//! Operator-only local session management. No engine or provider required.
+//! Operator-only local session management. Handoffs use offline identity.
 use clap::Subcommand;
 use serde_json::{json, Value};
 use soulsteads_harness::{
     config::Loaded,
+    engine::handoff::{self, Action},
     error::HarnessError,
     journal::{catalog::Change, RecentSessions, SessionStore},
     permitted_workspace,
@@ -11,6 +12,32 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    #[command(flatten)]
+    Manage(Manage),
+    /// Preview and confirm a new private handoff file. Metadata only by default.
+    Export {
+        session: String,
+        /// New file in an existing operator-owned directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Include visible prompts and final replies. Text may be sensitive.
+        #[arg(long)]
+        include_chat: bool,
+        /// Digest returned by the preceding review of this source and file.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Preview a local handoff and confirm a fresh session with untrusted text.
+    Import {
+        file: PathBuf,
+        /// Digest returned by the preceding review of this file and destination.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Manage {
     /// List recent project conversations with titles and fork lineage.
     List {
         /// Include other projects owned by this local agent.
@@ -58,14 +85,14 @@ pub(crate) enum ResultView {
     Changed { id: String, action: &'static str },
 }
 
-impl Command {
+impl Manage {
     pub(crate) fn run(
         self,
         store: &SessionStore,
         project: Option<&Path>,
     ) -> Result<ResultView, HarnessError> {
         let (id, action, change) = match &self {
-            Command::List {
+            Manage::List {
                 all_projects,
                 archived,
                 branches_of,
@@ -74,9 +101,9 @@ impl Command {
                     .session_catalog(project, *all_projects, *archived, branches_of.as_deref())
                     .map(ResultView::Catalog);
             }
-            Command::Rename { session, title } => (session, "Renamed", Change::Rename(title)),
-            Command::Archive { session } => (session, "Archived", Change::Archive),
-            Command::Restore { session } => (session, "Restored", Change::Restore),
+            Manage::Rename { session, title } => (session, "Renamed", Change::Rename(title)),
+            Manage::Archive { session } => (session, "Archived", Change::Archive),
+            Manage::Restore { session } => (session, "Restored", Change::Restore),
         };
         store.change_session(id, project, change)?;
         Ok(ResultView::Changed {
@@ -104,6 +131,37 @@ pub(crate) fn cli(
         return Ok(json!({"agent_id": agent,"sessions":store.list()?}));
     };
     let project = project(loaded, workspace)?;
+    let cmd = match cmd {
+        Command::Manage(command) => command,
+        Command::Export {
+            session,
+            output,
+            include_chat,
+            confirm,
+        } => {
+            return handoff::review(
+                loaded,
+                home,
+                project.as_deref(),
+                Action::Export {
+                    session: &session,
+                    include_chat,
+                },
+                &output,
+                confirm.as_deref(),
+            );
+        }
+        Command::Import { file, confirm } => {
+            return handoff::review(
+                loaded,
+                home,
+                project.as_deref(),
+                Action::Import,
+                &file,
+                confirm.as_deref(),
+            );
+        }
+    };
     match cmd.run(&store, project.as_deref())? {
         ResultView::Catalog(recent) => {
             let rows: Vec<_> = recent.sessions.into_iter().map(|entry| json!({
@@ -122,7 +180,7 @@ pub(crate) fn chat_command(
     command: &str,
     arguments: &str,
     session: Option<&str>,
-) -> Result<Command, &'static str> {
+) -> Result<Manage, &'static str> {
     if command == "/sessions" {
         let (all_projects, archived) = match arguments {
             "" => (false, false),
@@ -131,7 +189,7 @@ pub(crate) fn chat_command(
             "all archived" => (true, true),
             _ => return Err("usage: /sessions [all] [archived]"),
         };
-        return Ok(Command::List {
+        return Ok(Manage::List {
             all_projects,
             archived,
             branches_of: None,
@@ -140,13 +198,13 @@ pub(crate) fn chat_command(
     let session = session.ok_or("Open a saved session first.")?.to_owned();
     match (command, arguments) {
         ("/rename", "") => Err("usage: /rename <title>"),
-        ("/rename", title) => Ok(Command::Rename {
+        ("/rename", title) => Ok(Manage::Rename {
             session,
             title: title.into(),
         }),
-        ("/archive", "") => Ok(Command::Archive { session }),
-        ("/restore", "") => Ok(Command::Restore { session }),
-        ("/branches", "" | "archived") => Ok(Command::List {
+        ("/archive", "") => Ok(Manage::Archive { session }),
+        ("/restore", "") => Ok(Manage::Restore { session }),
+        ("/branches", "" | "archived") => Ok(Manage::List {
             all_projects: false,
             archived: arguments == "archived",
             branches_of: Some(session),

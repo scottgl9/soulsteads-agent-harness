@@ -30,6 +30,9 @@ impl History {
                     "Fork · {} inherited messages through record {}",
                     source.context_messages, source.parent_record
                 ),
+                None if matches!(records.get(1), Some((_, Record::HandoffImported { .. }))) => {
+                    "Imported conversation · untrusted text only".into()
+                }
                 None => "Saved session · no recorded turns".into(),
             },
         };

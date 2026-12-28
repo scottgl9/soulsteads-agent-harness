@@ -820,6 +820,9 @@ pub fn replay_updates(records: &[Record], dangling: &[String]) -> Vec<s::Session
                     });
                 }
             }
+            Record::HandoffImported { handoff } => out.push(s::SessionUpdate::UserMessageChunk(
+                s::ContentChunk::new(text_block(handoff.context())),
+            )),
             Record::UserMessage {
                 content, images, ..
             } => out.push(s::SessionUpdate::UserMessageChunk(s::ContentChunk::new(

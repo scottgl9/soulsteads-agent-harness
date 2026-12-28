@@ -15,6 +15,7 @@ mod durable_goal;
 pub(crate) use durable_goal::ACP_RETRY_REQUIRED;
 mod goal_boundary;
 pub(crate) mod goal_reviewer;
+pub mod handoff;
 use crate::journal::goals::{
     Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
 };

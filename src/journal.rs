@@ -27,6 +27,7 @@ pub mod evidence;
 pub mod fork;
 pub mod goal_inspection;
 pub mod goals;
+pub mod handoff;
 pub mod jobs;
 pub mod observation;
 pub mod review;
@@ -351,6 +352,11 @@ pub enum Record {
     /// Inherited, admitted conversation data; never an executable tool attempt.
     ForkContext {
         message: Message,
+    },
+    /// Operator-reviewed text from a different installation. Never a run,
+    /// model result, workspace grant or outstanding tool attempt.
+    HandoffImported {
+        handoff: handoff::Handoff,
     },
     /// Independent review evidence is never an executable tool or approval.
     ParallelReview {
@@ -1039,6 +1045,15 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
+        self.create_local(session_id, id, &[])
+    }
+
+    pub(crate) fn create_local(
+        &self,
+        session_id: &str,
+        id: &SessionIdentity,
+        initial: &[Record],
+    ) -> Result<Journal, HarnessError> {
         let project = if id.workspace.is_none() {
             self.local_project
                 .as_ref()
@@ -1046,7 +1061,7 @@ impl SessionStore {
         } else {
             None
         };
-        self.create_with_records(session_id, id, &[], None, project)
+        self.create_with_records(session_id, id, initial, None, project)
     }
 
     pub(crate) fn create_acp(
@@ -1199,6 +1214,16 @@ impl SessionStore {
         session_id: &str,
         max_bytes: u64,
     ) -> Result<Vec<Record>, HarnessError> {
+        self.closed_source(session_id, max_bytes)
+            .map(|(_, records, _)| records)
+    }
+
+    /// Keep the validated state and exact bytes together for reviewed exports.
+    pub(crate) fn closed_source(
+        &self,
+        session_id: &str,
+        max_bytes: u64,
+    ) -> Result<(SessionState, Vec<Record>, Vec<u8>), HarnessError> {
         use std::io::Read;
 
         let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
@@ -1226,7 +1251,7 @@ impl SessionStore {
             }
             offset += raw.len();
         }
-        Ok(out)
+        Ok((state, out, bytes))
     }
 
     /// Parse and validate a session WITHOUT changing anything on disk and
@@ -2112,6 +2137,15 @@ fn apply(
         Record::ParallelReview { event } => {
             scan.reviews.accept(st, &event, prefix)?;
             st.messages.extend(event.message());
+        }
+        Record::HandoffImported { handoff } => {
+            if st.records != 2 || !st.grants_recorded || st.acp_cwd.is_some() {
+                return Err(corrupt(offset, "invalid handoff position"));
+            }
+            handoff.validate()?;
+            st.messages.push(Message::User {
+                content: handoff.context(),
+            });
         }
         Record::SessionForked { lineage } => {
             if st.records != 2
