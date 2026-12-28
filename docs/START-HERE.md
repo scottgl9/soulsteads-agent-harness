@@ -152,6 +152,16 @@ to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
 
+### Find text in the open conversation
+
+Press Ctrl-F to search while keeping your draft, or enter `/find text`.
+Search is local and case-insensitive. It shows one matching excerpt per
+loaded prompt or reply, starting with the newest. Use Up and Down to move
+between results, or Enter for the next one. Esc returns to your draft.
+Search does not load older journal records, scan files or call a model.
+Use `/help` for the scrollable command list. The arrows and Page Up or
+Page Down move through it even in a narrow terminal.
+
 ### Find and switch terminal sessions
 
 Press F6 or enter `/sessions` to browse recent journals for the current

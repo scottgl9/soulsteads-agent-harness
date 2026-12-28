@@ -93,6 +93,12 @@ After loading or resuming, the next prompt uses the same journal context and
 normal identity and unknown-effect checks. Resolve interrupted effects
 through the CLI.
 
+New ACP sessions retain their canonical project directory even when the
+model has no workspace tools. That directory identifies the conversation
+for listing, titles, reconnects and forks. It gives the model no additional
+access. Reopen the session in the same directory. Older journals without
+a recorded directory stay out of the ACP inventory.
+
 Forking copies eligible conversation context. It sends no model request,
 runs no tool, and preserves the source journal. Forks start with their own
 title. Clients can call `session/load` on the child to display inherited

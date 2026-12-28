@@ -24,7 +24,8 @@ and developer guides are separate from published-release qualification.
 | I want to understand... | Guide |
 | --- | --- |
 | How CLI, ACP and model/tool execution share the same engine | [Architecture](ARCHITECTURE.md) |
-| How native Harness compares with OpenCode and its Rust client | [OpenCode parity assessment](OPENCODE-PARITY.md) |
+| What is missing compared with the OpenCode Rust client | [Investigation and next steps](OPENCODE-GAP-ANALYSIS.md) |
+| Which earlier OpenCode workflows were tested and improved | [Six-workflow assessment](OPENCODE-PARITY.md) |
 | Where tool and command isolation applies | [Command and tool isolation](COMMAND_ISOLATION.md) |
 | What the recorded tests actually proved, and what was not qualified | [Recorded qualification and preview limits](QUALIFICATION.md) |
 | Context budgets, checkpoints and measurement | [Context management](CONTEXT_MANAGEMENT.md) |

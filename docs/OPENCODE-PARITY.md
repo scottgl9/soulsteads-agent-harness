@@ -2,6 +2,10 @@
 
 [All guides](guide.md)
 
+For the later side-by-side Rust terminal and editor runs, see the
+[OpenCode gap investigation](OPENCODE-GAP-ANALYSIS.md). This page records
+the earlier six workflows and the changes made during that pass.
+
 ## Reference
 
 This assessment uses the OpenCode `dev` checkout at `763300946d` and the installed OpenCode v2.0.23 command. OpenCode’s Rust CLI and TUI are built on OpenTUI and connect to the TypeScript session server over HTTP. The checkout describes `opencode-native` as a separate binary under development. OpenCode also has a separate Rust provider SDK. Harness combines its Rust model client, policy, workspace tools, session engine, and terminal UI in one executable. [Rust CLI reference](https://github.com/anomalyco/opencode/blob/763300946d/packages/cli-rs/README.md) · [Rust provider SDK](https://github.com/anomalyco/opencode/blob/763300946d/packages/ai-rs/README.md) · [Harness architecture](ARCHITECTURE.md)
