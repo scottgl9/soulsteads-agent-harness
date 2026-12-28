@@ -178,7 +178,10 @@ entry and returns the file as stored, without expanding tokens in it.
 Use the declarations below to match `environments` (any),
 `requires_apps` (all), and the Hermes `requires_tools`, `requires_toolsets`,
 `fallback_for_tools`, `fallback_for_toolsets` and `session_platforms`
-conditions. A fallback is hidden when any primary is present. Omitting
+conditions. Harness trims surrounding spaces from condition names in the
+skill header. Environment and session platform tags ignore ASCII case.
+App, tool and toolset names are case-sensitive.
+A fallback is hidden when any primary is present. Omitting
 `session_platform` leaves that condition open. These names convey
 availability only. They never enable tools, contact apps or authorize
 commands.

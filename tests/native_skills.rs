@@ -200,6 +200,62 @@ fn hermes_categories_and_offer_filters_preserve_the_one_turn_manual_option() {
     assert!(!fallback.system_prompt.contains("Track the queue."));
 }
 
+#[test]
+fn hermes_offer_filters_trim_names_and_fold_only_environment_and_session_tags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cases = [
+        ("environment", "environments: [' KANBAN ']", true),
+        ("app", "requires_apps: ' board '", true),
+        ("toolset", "requires_toolsets: [' terminal ']", true),
+        (
+            "session",
+            "metadata: {hermes: {session_platforms: [' CLI ']}}",
+            true,
+        ),
+        (
+            "tools",
+            "metadata: {hermes: {requires_tools: [' ls ']}}",
+            true,
+        ),
+        (
+            "toolsets",
+            "metadata: {hermes: {requires_toolsets: ' terminal '}}",
+            true,
+        ),
+        (
+            "fallback",
+            "metadata: {hermes: {fallback_for_tools: [' ls ']}}",
+            false,
+        ),
+        (
+            "fallback-set",
+            "metadata: {hermes: {fallback_for_toolsets: [' terminal ']}}",
+            false,
+        ),
+        ("other-app", "requires_apps: [' BOARD ']", false),
+        (
+            "other-tool",
+            "metadata: {hermes: {requires_tools: [' LS ']}}",
+            false,
+        ),
+    ];
+    for (name, fields, _) in cases {
+        package(dir, name, fields, "local guidance");
+    }
+    let settings = format!(
+        "{HERMES}[skills.available]\nenvironments=['kanban']\napps=['board']\ntoolsets=['terminal']\ntools=['ls']\nsession_platform='cli'"
+    );
+    let engine = offline(dir, &settings);
+    let set = engine.skills.as_ref().unwrap();
+    assert_eq!(set.skills.len(), cases.len(), "{:?}", set.diagnostics);
+    for (name, _, visible) in cases {
+        let skill = set.skills.iter().find(|s| s.name == name).unwrap();
+        assert!(skill.user_invocable, "{name}");
+        assert_eq!(skill.model_invocable, visible, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn openclaw_workspace_names_select_one_pinned_package_without_directory_aliases() {
     let tmp = tempfile::tempdir().unwrap();

@@ -231,31 +231,38 @@ impl Availability {
         let platforms = names(conditions, "session_platforms")?;
         // Hermes treats environment and tool conditions as offer filters.
         // The operator can still load the skill explicitly for one turn.
+        // Only environment and session tags are case insensitive. Other
+        // names retain their case when trimming frontmatter whitespace.
         let offer = (environments.is_empty()
-            || environments.iter().any(|v| self.environments.contains(*v)))
+            || environments.iter().any(|v| {
+                self.environments
+                    .iter()
+                    .any(|s| v.trim().eq_ignore_ascii_case(s))
+            }))
             && (platforms.is_empty()
-                || self
-                    .session_platform
-                    .as_ref()
-                    .is_none_or(|s| platforms.iter().any(|v| v.eq_ignore_ascii_case(s))))
+                || self.session_platform.as_ref().is_none_or(|s| {
+                    platforms
+                        .iter()
+                        .any(|v| v.trim().eq_ignore_ascii_case(s.trim()))
+                }))
             && names(fields, "requires_apps")?
                 .iter()
-                .all(|a| self.apps.contains(*a))
+                .all(|a| self.apps.contains(a.trim()))
             && names(fields, "requires_toolsets")?
                 .iter()
-                .all(|s| self.toolsets.contains(*s))
+                .all(|s| self.toolsets.contains(s.trim()))
             && names(conditions, "requires_toolsets")?
                 .iter()
-                .all(|s| self.toolsets.contains(*s))
+                .all(|s| self.toolsets.contains(s.trim()))
             && names(conditions, "requires_tools")?
                 .iter()
-                .all(|s| self.tools.contains(*s))
+                .all(|s| self.tools.contains(s.trim()))
             && !names(conditions, "fallback_for_tools")?
                 .iter()
-                .any(|s| self.tools.contains(*s))
+                .any(|s| self.tools.contains(s.trim()))
             && !names(conditions, "fallback_for_toolsets")?
                 .iter()
-                .any(|s| self.toolsets.contains(*s));
+                .any(|s| self.toolsets.contains(s.trim()));
         Ok((true, offer))
     }
 }
