@@ -418,10 +418,10 @@ impl View {
         }
         s.dirty = true;
     }
-    pub(crate) async fn next(&self) -> io::Result<Option<String>> {
+    pub(crate) async fn next(&self, during_work: bool) -> io::Result<Option<String>> {
         loop {
             for _ in 0..64 {
-                if let Some(line) = self.tick()? {
+                if let Some(line) = self.tick(during_work)? {
                     return Ok(Some(line));
                 }
                 if !event::poll(std::time::Duration::ZERO)? {
@@ -440,7 +440,7 @@ impl View {
             if !event::poll(std::time::Duration::ZERO)? {
                 return Ok(());
             }
-            if let Some(line) = self.tick()? {
+            if let Some(line) = self.tick(true)? {
                 if !submit(line) {
                     return Ok(());
                 }
@@ -454,7 +454,7 @@ impl View {
         Ok(())
     }
 
-    fn tick(&self) -> io::Result<Option<String>> {
+    fn tick(&self, during_work: bool) -> io::Result<Option<String>> {
         let mut s = self.0.lock().unwrap();
         if s.dirty
             || (s.current.as_ref().is_some_and(|t| t.started.is_some())
@@ -519,6 +519,13 @@ impl View {
                 }
             }
             return Ok(None);
+        }
+        if during_work
+            && s.sessions.is_none()
+            && s.storage_menu.is_none()
+            && matches!(&input, KeyEvent::Key(k) if k.code == KeyCode::Esc && k.kind == KeyEventKind::Press)
+        {
+            return Ok(Some("/stop".into()));
         }
         if !s.keyboard_visible {
             if let KeyEvent::Key(k) = input {
@@ -836,6 +843,10 @@ impl State {
 
     fn draw(&mut self) -> io::Result<()> {
         let model_mismatch = self.model_mismatch();
+        let working = self
+            .current
+            .as_ref()
+            .is_some_and(|turn| turn.started.is_some());
         let selected = self.selected_activity();
         let expanded = self.expanded_activity();
         let commands = self.commands();
@@ -854,6 +865,8 @@ impl State {
                     "Enlarge terminal\nEsc denies this request"
                 } else if self.sessions.is_some() || self.storage_menu.is_some() {
                     "Enlarge terminal\nEsc closes the picker"
+                } else if working {
+                    "Enlarge terminal\nEsc cancels the turn"
                 } else {
                     "Enlarge terminal\nCtrl-C to exit"
                 };
@@ -1130,7 +1143,11 @@ impl State {
             }
             frame.render_widget(&self.editor, composer);
             let hints = "  Enter send · F2 activity · F6 sessions · F7 models · F8 storage · /help";
-            let footer_text = if model_mismatch && compact && footer.height > 1 {
+            let footer_text = if working && compact {
+                "Esc cancel · Enter queue".into()
+            } else if working {
+                "  Esc cancel · Enter queue · F2 activity · PgUp/PgDn scroll".into()
+            } else if model_mismatch && compact && footer.height > 1 {
                 "Choose the saved model to send\nF6 sessions · F7 models".into()
             } else if model_mismatch {
                 "F7 choose saved model · F6 sessions".into()

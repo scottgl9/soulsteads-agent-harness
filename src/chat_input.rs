@@ -38,7 +38,7 @@ impl ChatInput {
         if let Some(line) = self.queued.pop_front() {
             return Ok(Some(line));
         }
-        self.read_line().await
+        self.read_line(false).await
     }
 
     pub(crate) fn restore_next(&mut self, line: String) {
@@ -51,9 +51,9 @@ impl ChatInput {
         count
     }
 
-    async fn read_line(&mut self) -> io::Result<Option<String>> {
+    async fn read_line(&mut self, during_work: bool) -> io::Result<Option<String>> {
         if let Some(ui) = &self.view {
-            return ui.next().await;
+            return ui.next(during_work).await;
         }
         loop {
             if self.eof {
@@ -176,7 +176,7 @@ impl ChatInput {
             tokio::select! {
                 biased;
                 output = &mut work => return output,
-                line = self.read_line(), if !self.eof => {
+                line = self.read_line(true), if !self.eof => {
                     match line {
                         Ok(Some(line)) => self.buffer_during_work(line, cancel, &mut warned_full),
                         Ok(None) => {}

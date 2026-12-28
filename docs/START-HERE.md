@@ -127,6 +127,7 @@ The conversation appears above a fixed multiline composer.
 | --- | --- |
 | Enter | Send the prompt |
 | Alt+Enter | Add a newline |
+| Esc | Cancel the active turn and keep the unsent draft |
 | F2 | Expand tool activity |
 | Page Up / Page Down | Scroll the conversation |
 

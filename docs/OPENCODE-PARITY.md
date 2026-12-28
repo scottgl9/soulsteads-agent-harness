@@ -35,3 +35,9 @@ The current parity additions cover filename-only discovery and ACP fork and titl
 Live terminal profile selection also passed with Qwen4 and Halogen Qwen 3.8. The owner canceled a profile review after shrinking the pane, recovered the draft, then confirmed a fresh chat at 44×15. Each model answered in its own journal.
 
 A raw ACP v1 client against Qwen4 used filename-only discovery against synthetic source, forked the admitted journal, and recalled its marker from the child. Parent bytes stayed identical. A new ACP connection listed both titles and replayed the child’s inherited history without executing a tool.
+
+An interactive terminal comparison used a loopback fixture that held the first
+model response. OpenCode v2.0.23 accepted a subsequent request after Escape
+interrupted the first. Harness now uses Escape to cancel the active turn and
+keeps any unsent draft available in the composer. With an approval or picker
+open, Escape declines the request or closes the picker.

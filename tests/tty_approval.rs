@@ -416,6 +416,46 @@ async fn abandoned_pty_fixture_reaps_its_child() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_escape_cancels_active_work_and_keeps_an_unsent_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        Step {
+            delay_ms: 10_000,
+            ..ok(text_body("Late reply from cancelled turn"))
+        },
+        ok(text_body("Reply to the preserved draft")),
+    ])
+    .await;
+    let setup = Setup::new(directory.path(), &server.url);
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Hold the first turn\r");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.requests.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the first provider request did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pty.type_bytes(b"Keep this unsent draft");
+    assert!(pty.wait_for_rendered("Keep this unsent draft", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("cancelling the current turn", 3));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Reply to the preserved draft", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("Keep this unsent draft"));
+    assert!(requests.iter().all(|request| !request.contains("/stop")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chat_terminal_has_a_compact_welcome_and_local_status() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("first answer"))]).await;
@@ -1850,6 +1890,7 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
     );
     assert!(!s.home().join("workspace-edits").exists());
     pty.resize(112, 26);
+    assert!(pty.wait_for_rendered("F2 activity", 5));
     pty.type_bytes(b"review fresh source\r");
     assert!(pty.wait_for_rendered("Review workspace edits", 5));
     assert!(pty.wait_for_rendered("Type yes", 5));
