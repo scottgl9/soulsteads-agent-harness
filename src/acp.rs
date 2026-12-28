@@ -1834,16 +1834,23 @@ impl Shared {
         let host = if self.loaded.config.mcp_servers.is_empty() && session.client_mcp.is_empty() {
             None
         } else {
-            Some(Arc::new(
-                connect_mcp(
-                    &self.loaded,
-                    &session.client_mcp,
-                    Some(&session.workspace),
-                    &cancel,
-                )
-                .await
-                .map_err(|e| map_harness(&e))?,
-            ))
+            match connect_mcp(
+                &self.loaded,
+                &session.client_mcp,
+                Some(&session.workspace),
+                &cancel,
+            )
+            .await
+            {
+                Ok(host) => Some(Arc::new(host)),
+                Err(HarnessError::Mcp {
+                    code: "mcp_connect_failed",
+                    ..
+                }) if cancel.is_cancelled() => {
+                    return map_outcome(&crate::engine::cancelled_before_run());
+                }
+                Err(error) => return Err(map_harness(&error)),
+            }
         };
         let result = async {
             let mut engine = self.engine_for(

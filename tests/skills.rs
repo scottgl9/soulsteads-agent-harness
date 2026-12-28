@@ -1516,3 +1516,45 @@ async fn enabling_skills_on_resume_after_deny_is_a_grants_change() {
         .await;
     assert!(ok.is_ok(), "{ok:?}");
 }
+
+#[tokio::test]
+async fn local_skill_picker_pre_cancelled_activation_never_admits_a_turn() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("skills");
+    write_raw(
+        &root,
+        "review",
+        &skill_md("review", "Review reports.", "Read the meeting notes."),
+    );
+    let server = start(vec![]).await;
+    let extra = roots_toml(&[&root]);
+    let mut setup = Setup::new(d.path(), &server.url);
+    setup.extra_toml = &extra;
+    let (engine, _) = setup.engine();
+    let sid = engine.create_session().unwrap();
+    let before = journal(&setup, &sid);
+    for session_id in [None, Some(sid.clone())] {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = engine
+            .run_with_skill(
+                RunRequest {
+                    task: "Review notes.".into(),
+                    session_id,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                "review",
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, soulsteads_harness::RunStatus::Cancelled);
+        assert_eq!(out.reason.as_deref(), Some("cancelled"));
+        assert!(out.session_id.is_empty() && out.run_id.is_empty());
+        assert_eq!((out.turns, out.tool_calls), (0, 0));
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(journal(&setup, &sid), before);
+}

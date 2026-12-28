@@ -1990,7 +1990,7 @@ async fn main() -> ExitCode {
             match result {
                 Ok(o) => {
                     if o.session_id.is_empty() && o.run_id.is_empty() {
-                        // A remote skill preflight can stop before admitting a
+                        // A skill preflight can stop before admitting a
                         // session. Report the outcome without inventing IDs.
                         if jsonl {
                             println!(
@@ -4840,6 +4840,13 @@ async fn chat(
                 ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
             }
             match r {
+                Ok(o) if o.run_id.is_empty() => {
+                    // A stopped skill read never consumed this chat's session,
+                    // pending acknowledgements or reviewed changes.
+                    last_status = o.status;
+                    last_turn = Some(o.status);
+                    notice!("[skill] {}", o.status.as_str());
+                }
                 Ok(o) => {
                     session = Some(o.session_id);
                     last_status = o.status;

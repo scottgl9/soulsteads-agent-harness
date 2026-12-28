@@ -408,3 +408,51 @@ async fn local_skill_picker_resets_on_fork_load_close_resume_and_process_restart
         .iter()
         .all(|r| !r.contains("PRIVATE-RECEIPT")));
 }
+
+#[tokio::test]
+async fn local_skill_picker_immediate_cancel_returns_cancelled_during_admission() {
+    immediate_cancel("").await;
+}
+
+#[tokio::test]
+async fn local_skill_picker_cancellation_during_mcp_startup_is_not_a_connection_error() {
+    // This server waits for input without replying to the MCP handshake.
+    immediate_cancel(
+        r#"
+[[mcp_servers]]
+name = "waiting"
+transport = "stdio"
+command = "/bin/sh"
+args = ["-c", "while read -r line; do :; done"]
+default_approval = "deny"
+"#,
+    )
+    .await;
+}
+
+async fn immediate_cancel(mcp: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    packages(dir.path());
+    // Cancel in the same write. Hold any model reply if the reader wins the
+    // race, so this never relies on wall-clock timing or a provider delay.
+    let (server, _received, _release) =
+        start_with_response_gate(vec![ok(text_body("late"))], 0).await;
+    let extra = format!("{SKILLS}{ENABLE}{mcp}");
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.extra_toml = &extra;
+    let (mut peer, new) = attach(&setup, initialize()).await;
+    let sid = &new["sessionId"];
+    let dispatch = choice(&new["configOptions"]);
+    arm(&mut peer, sid, dispatch).await;
+    let submit = json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":task()}});
+    let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}});
+    peer.send(&format!("{submit}\n{cancel}")).await;
+    let reset = peer.recv().await;
+    assert_eq!(
+        choice(&reset["params"]["update"]["configOptions"]),
+        dispatch
+    );
+    let stop = peer.recv().await;
+    assert_eq!(stop["id"], 4);
+    assert_eq!(stop["result"]["stopReason"], "cancelled", "{stop}");
+}

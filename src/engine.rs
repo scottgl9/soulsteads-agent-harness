@@ -1342,11 +1342,15 @@ impl Engine {
                 max_bytes: limits.skills_max_skill_md_bytes,
             });
         }
-        let skill = guarded(tool.call(&args, &cancel), &cancel, deadline)
-            .await
-            .map_err(|s| HarnessError::Config(format!("skill load stopped: {}", stop_reason(s))))?
-            .map_err(|e| HarnessError::Config(format!("skill load failed: {e:?}")))?
-            .text;
+        let loaded = guarded(tool.call(&args, &cancel), &cancel, deadline).await;
+        let skill = match pre_check(&cancel, deadline).map_or(loaded, Err) {
+            Ok(result) => {
+                result
+                    .map_err(|e| HarnessError::Config(format!("skill load failed: {e:?}")))?
+                    .text
+            }
+            Err(stop) => return Ok(preflight_stopped(stop)),
+        };
         if skill.len() > limits.tool_output_max_bytes {
             return Err(HarnessError::Config(format!(
                 "framed skill exceeds limits.tool_output_max_bytes={}",
@@ -1406,17 +1410,6 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);
         // The outer guard shares the run deadline. Dropping the MCP read future
         // on deadline/cancellation asks rmcp to cancel its pending peer request.
-        let stopped_before_run = |stop| RunOutcome {
-            // The skill preflight stopped before any session or run was admitted.
-            session_id: String::new(),
-            run_id: String::new(),
-            status: stop_status(stop),
-            reason: Some(stop_reason(stop)),
-            final_text: None,
-            turns: 0,
-            tool_calls: 0,
-            error: None,
-        };
         let entry = guarded(
             host.read_remote_skill(origin, uri, &cancel),
             &cancel,
@@ -1425,7 +1418,7 @@ impl Engine {
         .await;
         let entry = match pre_check(&cancel, deadline).map_or(entry, Err) {
             Ok(entry) => entry.map_err(|_| HarnessError::RemoteSkillActivation)?,
-            Err(stop) => return Ok(stopped_before_run(stop)),
+            Err(stop) => return Ok(preflight_stopped(stop)),
         };
         let skill = crate::skills::frame_remote_entry(
             &entry.origin,
@@ -1436,7 +1429,7 @@ impl Engine {
         )
         .map_err(|_| HarnessError::RemoteSkillActivation)?;
         if let Some(stop) = pre_check(&cancel, deadline) {
-            return Ok(stopped_before_run(stop));
+            return Ok(preflight_stopped(stop));
         }
         if skill.len() > limits.tool_output_max_bytes {
             return Err(HarnessError::Config(format!(
@@ -5535,6 +5528,24 @@ impl Engine {
         let (text, truncated) = truncate_utf8(&text, self.policy.limits.tool_output_max_bytes);
         self.append_result(ctx, messages, &cr, status, &text, truncated)?;
         Ok(None)
+    }
+}
+
+pub(crate) fn cancelled_before_run() -> RunOutcome {
+    preflight_stopped(Stop::Cancelled)
+}
+
+/// No run has been admitted yet. Report the stop without inventing journal IDs.
+fn preflight_stopped(stop: Stop) -> RunOutcome {
+    RunOutcome {
+        session_id: String::new(),
+        run_id: String::new(),
+        status: stop_status(stop),
+        reason: Some(stop_reason(stop)),
+        final_text: None,
+        turns: 0,
+        tool_calls: 0,
+        error: None,
     }
 }
 
