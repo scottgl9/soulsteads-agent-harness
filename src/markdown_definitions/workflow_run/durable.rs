@@ -253,17 +253,22 @@ impl Execution<'_> {
                 return Err("step_outcome_unknown");
             }
             let mut decision = evaluate(reservation, outcome, step.requires, &self.bindings);
-            if self.cancel.is_cancelled() {
-                decision.failure = Some(WorkflowFailure::Cancelled);
-                decision.gates.clear();
-            } else if Instant::now() >= deadline || remaining(&writer.state().binding).is_err() {
+            if Instant::now() >= deadline || remaining(&writer.state().binding).is_err() {
                 decision.failure = Some(WorkflowFailure::DeadlineExceeded);
                 decision.gates.clear();
+            }
+            // Only the verified child's own cancellation can settle this step.
+            // A late signal must never convert another outcome to cancellation.
+            let cancelled = decision.run_status == RunStatus::Cancelled
+                && decision.failure == Some(WorkflowFailure::Cancelled)
+                && decision.gates.is_empty();
+            if self.cancel.is_cancelled() && !cancelled {
+                return Err("step_outcome_unknown");
             }
             let binding = writer.state().binding.clone();
             let admitted = writer
                 .publish_decision(decision, || {
-                    !self.cancel.is_cancelled()
+                    (cancelled || !self.cancel.is_cancelled())
                         && Instant::now() < deadline
                         && remaining(&binding).is_ok()
                 })
@@ -357,6 +362,16 @@ fn verify_child(
     let Ok(records) = store.closed_snapshot(&reservation.session_id, 16 * 1024 * 1024) else {
         return false;
     };
+    let cancelled = outcome.status == RunStatus::Cancelled;
+    if cancelled
+        && (outcome.reason.as_deref() != Some("cancelled")
+            || outcome.turns != 1
+            || outcome.tool_calls != 0
+            || outcome.final_text.is_some()
+            || outcome.error.is_some())
+    {
+        return false;
+    }
     let id = &reservation.run_id;
     let mut admission = 0;
     let mut begun = 0;
@@ -377,8 +392,12 @@ fn verify_child(
                 run_id,
                 status,
                 reason,
-                ..
+                provider_failure,
+                context_limit,
             } if run_id == id && status == outcome.status.as_str() && reason == &outcome.reason => {
+                if cancelled && (provider_failure.is_some() || context_limit.is_some()) {
+                    return false;
+                }
                 finished += 1
             }
             Record::AssistantMessage {
@@ -387,15 +406,15 @@ fn verify_child(
                 tool_calls,
                 attempt_ids,
                 check_id: None,
-            } if run_id == id && tool_calls.is_empty() && attempt_ids.is_empty() => {
+            } if !cancelled && run_id == id && tool_calls.is_empty() && attempt_ids.is_empty() => {
                 if outcome.status == RunStatus::Completed && content != &outcome.final_text {
                     return false;
                 }
                 replies += 1;
             }
             Record::SessionStarted { .. } => {}
-            Record::ModelUsage { run_id, .. } | Record::RunControlEnabled { run_id }
-                if run_id == id => {}
+            Record::ModelUsage { run_id, .. } if !cancelled && run_id == id => {}
+            Record::RunControlEnabled { run_id } if run_id == id => {}
             _ => return false,
         }
     }

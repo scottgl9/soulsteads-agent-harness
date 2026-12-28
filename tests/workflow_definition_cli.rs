@@ -522,6 +522,80 @@ mod durable_workflows {
     }
 
     #[tokio::test]
+    async fn durable_signals_record_a_settled_cancellation_without_retry() {
+        use common::{ok, start_with_response_gate, text_body};
+        for (signal, index) in [(libc::SIGINT, 0), (libc::SIGTERM, 1)] {
+            let temp = fixture();
+            let root = temp.path();
+            let (server, received, release) = start_with_response_gate(
+                vec![ok(text_body(FIRST_LITERAL)), ok(text_body(LAST_LITERAL))],
+                index,
+            )
+            .await;
+            config(root, &server.url, "");
+            let hash = route_hash(root).unwrap();
+            let verb = if index == 0 {
+                "run"
+            } else {
+                stop_at_checkpoint(root, &hash).await;
+                "resume"
+            };
+            let active = wait_for_provider(
+                &mut durable_action(root, verb, &hash, FIRST_LITERAL),
+                received,
+            )
+            .await;
+            let running = workflow_status(root).await;
+            assert_eq!(running["status"], "running");
+            // SAFETY: signal only the live CLI we started for this test.
+            assert_eq!(
+                unsafe { libc::kill(active.id().unwrap() as libc::pid_t, signal) },
+                0
+            );
+            let output = tokio::time::timeout(CLI_BOUND, active.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(release);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stopped = report(&output);
+            assert_eq!(stopped["status"], "cancelled", "{stopped}");
+            assert_eq!(stopped["reason"], "cancelled");
+            assert_eq!(stopped["steps"].as_array().unwrap().len(), index + 1);
+            let step = &stopped["steps"][index];
+            assert_eq!(step["run_status"], "cancelled");
+            assert_eq!(step["gates"], json!([]));
+            assert_eq!(step["session_id"], running["pending"]["session_id"]);
+            assert_eq!(step["run_id"], running["pending"]["run_id"]);
+            assert_eq!(journal(root, step).last().unwrap()["status"], "cancelled");
+            let owner = fs::read(owner_path(root)).unwrap();
+            assert_eq!(workflow_status(root).await, stopped);
+            let resumed =
+                cli_output(&mut durable_action(root, "resume", &hash, FIRST_LITERAL)).await;
+            assert_eq!(resumed.status.code(), Some(1));
+            assert_eq!(report(&resumed), stopped);
+            assert_eq!(fs::read(owner_path(root)).unwrap(), owner);
+
+            // A prior invocation might have stopped after syncing its proposal.
+            // A later reader cannot confirm it, even with a cancelled child.
+            let mut lines: Vec<_> = owner.split_inclusive(|&b| b == b'\n').collect();
+            let last: Value = serde_json::from_slice(lines.pop().unwrap()).unwrap();
+            assert_eq!(last["event"]["type"], "decision_confirmed");
+            let unconfirmed = lines.concat();
+            fs::write(owner_path(root), &unconfirmed).unwrap();
+            let pending = workflow_status(root).await;
+            assert_eq!(pending["status"], "reconciling");
+            assert_eq!(pending["reason"], "step_outcome_unknown");
+            assert_eq!(pending["pending"], running["pending"]);
+            let retry = cli_output(&mut durable_action(root, "resume", &hash, FIRST_LITERAL)).await;
+            assert_eq!(retry.status.code(), Some(1));
+            assert_eq!(report(&retry), pending);
+            assert_eq!(fs::read(owner_path(root)).unwrap(), unconfirmed);
+            assert_eq!(server.requests.lock().unwrap().len(), index + 1);
+        }
+    }
+
+    #[tokio::test]
     async fn durable_status_does_not_resolve_a_killed_provider_reservation() {
         use common::{ok, start_with_response_gate, text_body};
         use std::os::unix::process::ExitStatusExt;

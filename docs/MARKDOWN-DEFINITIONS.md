@@ -364,4 +364,14 @@ Use the configured agent ID with `status`. A checkpoint reports `ready` with the
 
 The Harness reserves each attempt in the workflow owner journal before dispatch. After reading back the linked child and checking its gates, it syncs the proposed decision and rechecks the deadline before recording a separate confirmation. The confirmation attests that the decision was already synced and admitted; an unconfirmed proposal cannot advance the workflow. A failed decision sync or a deadline before confirmation leaves the reservation unresolved, not complete. A crash after a durable decision leaves that step verified. A reservation with no durable decision reports `reconciling` when no writer holds the run; it never causes a retry or skips the step, even if the ordinary child journal says it completed. An incomplete or unsupported owner journal is refused without repair. There is no reconciliation command or automatic retry in v1. A passed final decision completes the workflow; a failed decision is terminal. Repeating resume of a completed run with the same authority returns its recorded result without inference.
 
+If you press Ctrl+C or send SIGTERM during a provider request, the active
+controller can record a terminal `cancelled` result. It must verify that the
+child stopped without recording a reply, usage or tool activity, then sync
+and confirm the cancellation before the original deadline. This step has no
+gate results. The provider may already have received the request. Repeating
+`resume` returns the recorded cancellation without another request.
+A hard stop, a late signal after a reply, or an unconfirmed cancellation
+can leave the run `reconciling`. Inspect the pending session before choosing
+whether to start a separate run.
+
 The owner journal lives alongside ordinary journals but starts with a different header; ordinary run, load, observation, receipt, and compaction paths cannot use it. Existing sessions are not migrated. It records reservation IDs and gate decisions, not operator reply literals or artifact inputs; the usual child journals still contain model prompts and replies. Artifact matches are historical checks of bytes at the gate, not proof of authorship, freshness, or an external action.
