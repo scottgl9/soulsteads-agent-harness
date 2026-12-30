@@ -19,7 +19,7 @@ from a2a_async_brief import stop_reviewer
 from a2a_task_readback import Recorder
 from acp_approval_recovery import reap
 from independent_a2a import TOKEN, WAIT, Model, load_lines, model, start_receiver, write_json
-from nh1_run_scoped_evidence import tool_call
+from scripted_provider import tool_call
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples/a2a-review"
 TASK = "Review PR #22"

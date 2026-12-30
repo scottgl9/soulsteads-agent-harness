@@ -15,9 +15,8 @@ from time import monotonic
 from uuid import uuid4
 
 from acp_approval_recovery import Client, journal, prompt, restored_model
-from nh1_run_scoped_evidence import tool_call, tool_result
 from nh3_job_loss_recovery import JOB_TOOLS, PROBE, wait_ready
-from scripted_provider import response
+from scripted_provider import response, tool_call, tool_result
 
 WAIT = 8
 MODEL = "acp-correction-fixture"

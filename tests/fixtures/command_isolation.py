@@ -16,8 +16,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 
-from nh1_run_scoped_evidence import tool_call
-from scripted_provider import MODEL, ScriptedRequestHandler, response
+from scripted_provider import MODEL, ScriptedRequestHandler, response, tool_call
 
 BOUNDS = 15
 TOOLS = ["run_command"]

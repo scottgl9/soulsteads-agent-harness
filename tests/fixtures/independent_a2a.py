@@ -13,8 +13,7 @@ from threading import Event, Thread
 from time import monotonic, sleep
 
 from acp_approval_recovery import reap
-from nh1_run_scoped_evidence import tool_call
-from scripted_provider import ScriptedRequestHandler, response
+from scripted_provider import ScriptedRequestHandler, response, tool_call
 
 WAIT = 8
 TOKEN = "fixture-only-independent-reviewer-token"
