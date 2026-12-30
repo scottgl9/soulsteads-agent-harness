@@ -63,6 +63,16 @@ fn input_ready() -> io::Result<bool> {
     event::poll(std::time::Duration::from_micros(100))
 }
 
+// A short poll can expire before Crossterm checks its buffered keys if
+// this thread is descheduled. Recheck with a longer deadline before arming
+// a review or handing the keyboard back to the composer.
+fn review_input_ready() -> io::Result<bool> {
+    if input_ready()? {
+        return Ok(true);
+    }
+    event::poll(std::time::Duration::from_millis(5))
+}
+
 // Each review and subsequent submission require a fresh gesture. A large
 // paste must not overflow the bounded drain into a confirmation or submit.
 fn discard_review_typeahead() -> io::Result<()> {
@@ -74,7 +84,7 @@ fn discard_review_typeahead() -> io::Result<()> {
 
 fn drain_review_input() -> io::Result<bool> {
     for _ in 0..256 {
-        if !input_ready()? {
+        if !review_input_ready()? {
             return Ok(true);
         }
         if let KeyEvent::Key(key) = event::read()? {
@@ -1619,7 +1629,7 @@ impl State {
                 // Drop any pending type-ahead on the transition to a review.
                 // Don't arm until the prior input queue is empty.
                 for _ in 0..64 {
-                    if !input_ready()? {
+                    if !review_input_ready()? {
                         a.ready = true;
                         break;
                     }

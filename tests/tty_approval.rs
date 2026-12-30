@@ -1222,15 +1222,23 @@ async fn tui_model_continuation_requires_a_visible_review_and_an_explicit_next_p
     let pty = open_pty();
     let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
     assert!(pty.wait_for_rendered("Copper answer", 10));
-    pty.type_bytes(b"/continue alt.toml\ryqueued\r");
-    assert!(
-        pty.wait_for_rendered("y creates child", 5),
-        "{}",
-        pty.rendered_text()
-    );
-    assert!(pty
-        .rendered_text()
-        .contains("2 messages including 0 tool results"));
+    for attempt in 0..3 {
+        pty.type_bytes(b"/continue alt.toml\ryqueued\r");
+        assert!(
+            pty.wait_for_rendered("y creates child", 5),
+            "{}",
+            pty.rendered_text()
+        );
+        assert!(pty
+            .rendered_text()
+            .contains("2 messages including 0 tool results"));
+        if attempt < 2 {
+            pty.type_bytes(b"\x1b");
+            assert!(pty.wait_for_rendered("Copper answer", 5));
+            assert!(pty.wait_for_rendered("Enter send", 5));
+            assert_eq!(setup.engine().0.store.list().unwrap().len(), 1);
+        }
+    }
     pty.resize(42, 14);
     assert!(pty.wait_for_rendered("Enlarge", 5));
     pty.type_bytes(b"y");
