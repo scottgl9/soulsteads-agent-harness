@@ -81,14 +81,13 @@ class Peer(ScriptedRequestHandler):
             assert set(menu) == set(peer.tools)
             if len(peer.requests) == 1:
                 schema = menu["read_batch"]
-                if peer.require_type_schema:
-                    selectors = ("pattern", "rust_function", "rust_type",
-                                 "rust_value", "rust_module", "rust_macro")
-                    assert all(schema["properties"][key]["maxLength"] == 64 for key in selectors[1:])
-                    assert schema["oneOf"] == [
-                        *({"required": [key, "path"]} for key in selectors),
-                        {"required": ["windows"]},
-                    ]
+                selectors = ("pattern", "rust_function", "rust_type",
+                             "rust_value", "rust_module", "rust_macro")
+                assert all(schema["properties"][key]["maxLength"] == 64 for key in selectors[1:])
+                assert schema["oneOf"] == [
+                    *({"required": [key, "path"]} for key in selectors),
+                    {"required": ["windows"]},
+                ]
                 reply = {"tool_calls": [{"id": "lookup", "type": "function", "function":
                          {"name": "read_batch", "arguments": json.dumps(peer.args)}}]}
             else:
@@ -108,10 +107,8 @@ class Peer(ScriptedRequestHandler):
         self.wfile.write(raw)
 
 
-def run(binary, root, case, baseline):
+def run(binary, root, case):
     expected = CASES[case]
-    if baseline and case == "type":
-        expected = TYPE, "error", None, "unexpected read_batch argument", 1
     source = {
         "trailing-comment": ("struct Target /* continuation */", "{ field: u8 }"),
         "raw-spacing": ("struct r# Target;", "type r#Target = u8;"),
@@ -167,10 +164,10 @@ def run(binary, root, case, baseline):
             )
         },
     }.get(case, SOURCE)
-    return run_lookup(binary, root, case, expected, source, baseline)
+    return run_lookup(binary, root, case, expected, source)
 
 
-def run_lookup(binary, root, case, expected, source, baseline):
+def run_lookup(binary, root, case, expected, source):
     args, status, lines, reason, charges = expected
     root.mkdir()
     work = root / "workspace"
@@ -192,7 +189,7 @@ def run_lookup(binary, root, case, expected, source, baseline):
         peer.requests, peer.errors = [], []
         omitted = {"missing-authority": "read_file", "missing-search": "search_files"}.get(case)
         peer.tools = [tool for tool in TOOLS if tool != omitted]
-        peer.args, peer.require_type_schema = args, not baseline
+        peer.args = args
         thread = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
@@ -255,16 +252,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--baseline", action="store_true", help="prove initial lack of the selector")
     parser.add_argument("--case", choices=CASES)
     args = parser.parse_args()
     binary, root = args.binary.resolve(strict=True), args.output.resolve()
     os.umask(0o077)
     root.mkdir(mode=0o700)
-    cases = ("literal", "function", "type") if args.baseline else (
-        (args.case,) if args.case else CASES
-    )
-    results = {case: run(binary, root / case, case, args.baseline) for case in cases}
+    cases = (args.case,) if args.case else CASES
+    results = {case: run(binary, root / case, case) for case in cases}
     report = {"verified": True, "cases": results,
               "loopback_requests": sum(case["provider_requests"] for case in results.values()),
               "upstream_requests": 0, "binary_sha256": sha256(binary.read_bytes()).hexdigest()}

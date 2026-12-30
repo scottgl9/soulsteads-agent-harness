@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use soulsteads_harness::journal::{Record, SessionStore};
-use soulsteads_harness::{RunRequest, RunStatus};
+use soulsteads_harness::RunStatus;
 use tokio_util::sync::CancellationToken;
 /// The CLI tests fork children while sibling in-process tests hold session
 /// `flock`s; a forked child briefly inherits the lock's file description, so
@@ -12,27 +12,9 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn request(sid: Option<&str>, task: &str) -> RunRequest {
-    RunRequest {
-        task: task.into(),
-        session_id: sid.map(str::to_string),
-        ack_interrupted: vec![],
-        allow_instruction_change: false,
-        allow_grants_change: false,
-    }
-}
-fn initial() -> Vec<Step> {
-    vec![
-        ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
-        ok(text_body("Earlier task done with evidence.")),
-        ok(calls_body(&[("b", "read_file", r#"{"path":"new.txt"}"#)])),
-        ok(text_body("Recent task still has pending operator review.")),
-    ]
-}
-// A large deterministic case with a source digest frozen against the prior
-// planner. Print elapsed time for comparison, never gate CI on a clock.
+
 #[test]
-fn long_history_compaction_planning_cost() {
+fn long_history_keeps_the_largest_serializable_prefix() {
     use soulsteads_harness::journal::compaction;
     let user = |content: &str| Record::UserMessage {
         a2a: None,
@@ -51,9 +33,7 @@ fn long_history_compaction_planning_cost() {
     records.extend(std::iter::repeat_n(answer.clone(), 10_000));
     records.push(user("Latest correction"));
     records.extend(std::iter::repeat_n(answer, 4));
-    let started = std::time::Instant::now();
     let plan = compaction::plan(&records).unwrap();
-    let elapsed_ms = started.elapsed().as_millis();
     let covered = plan.covered_records;
     let sha = soulsteads_harness::instructions::sha256_hex(plan.source.as_bytes());
     assert_eq!((covered, plan.source.len()), (484, 130_897));
@@ -66,12 +46,6 @@ fn long_history_compaction_planning_cost() {
         compaction::source(&records[..covered]).unwrap()
     );
     assert!(compaction::source(&records[..=covered]).is_err());
-    println!(
-        "records={} covered={covered} bytes={} sha256={} elapsed_ms={elapsed_ms}",
-        records.len(),
-        plan.source.len(),
-        sha
-    );
 }
 
 #[test]
@@ -120,7 +94,7 @@ async fn manual_compaction_refuses_recorded_uncertainty_and_unreconciled_jobs() 
     let _serial = serial();
     for open_job in [true, false] {
         let d = tempfile::tempdir().unwrap();
-        let mut steps = initial();
+        let mut steps = history_steps();
         steps.push(ok(text_body("summary should never be requested")));
         let srv = start(steps).await;
         let s = Setup::new(d.path(), &srv.url);
@@ -175,7 +149,7 @@ async fn manual_compaction_refuses_recorded_uncertainty_and_unreconciled_jobs() 
 async fn summary_is_consumed_after_reload_with_anchors_tail_and_real_wire_cap() {
     let _serial = serial();
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.extend([
         ok(text_body(
             "Earlier exact amount was 17.50. Pending review, not task complete.",
@@ -243,7 +217,7 @@ async fn summary_is_consumed_after_reload_with_anchors_tail_and_real_wire_cap() 
 async fn opted_in_reasoning_model_caps_tool_free_summary_without_setting_effort() {
     let _serial = serial();
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.push(ok(text_body("Fixture evidence summarized.")));
     let srv = start(steps).await;
     let mut s = Setup::new(d.path(), &srv.url);
@@ -276,7 +250,7 @@ baseline = "medium"
 async fn summary_preserves_the_selected_cap_without_tools_or_reasoning() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.push(ok(text_body("Fixture evidence summarized.")));
     let server = start(steps).await;
     let mut setup = Setup::new(dir.path(), &server.url);
@@ -350,7 +324,7 @@ async fn failures_tools_truncation_cancel_are_charged_without_summary_or_retry()
         ),
     ] {
         let d = tempfile::tempdir().unwrap();
-        let mut steps = initial();
+        let mut steps = history_steps();
         steps.push(step);
         let srv = start(steps).await;
         let s = Setup::new(d.path(), &srv.url);
@@ -397,7 +371,7 @@ async fn failures_tools_truncation_cancel_are_charged_without_summary_or_retry()
 async fn repeated_compaction_uses_latest_checkpoint_after_fresh_process() {
     let _serial = serial();
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.extend([
         ok(text_body(
             "Checkpoint one: retain exact evidence; review remains pending.",
@@ -496,7 +470,7 @@ async fn cli_processes_use_newest_checkpoint_after_reopen() {
     const ONE: &str = "CKPT-ONE-ALPHA retain exact evidence; review pending.";
     const TWO: &str = "CKPT-TWO-OMEGA no publishing; review still pending.";
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.extend([
         ok(text_body(ONE)),
         ok(text_body("Checked the evidence; review is pending.")),
@@ -650,7 +624,7 @@ async fn assert_compaction_refusal_is_charged(in_run: bool, tokens: (Option<u64>
         _ => (1000, "session_token_usage_unverifiable"),
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     if in_run {
         steps[2] = ok(calls_body(&[("b", "read_file", r#"{"path":"old.txt"}"#)]));
         steps.push(ok(calls_body(&[(
@@ -753,7 +727,7 @@ async fn failed_compaction_preserves_checkpoint_after_cli_reopen() {
     let _serial = serial();
     const GOOD: &str = "CKPT-GOOD-ALPHA retain exact evidence; review pending.";
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     steps.extend([
         ok(text_body(GOOD)),
         ok(text_body("Checked the evidence; review is pending.")),
@@ -902,7 +876,7 @@ async fn interrupted_compaction_retains_charge_without_retry_after_reopen() {
     let _serial = serial();
     const GOOD: &str = "CKPT-GOOD-ALPHA retain exact evidence; review pending.";
     let d = tempfile::tempdir().unwrap();
-    let mut steps = initial();
+    let mut steps = history_steps();
     // Keep the same four initial provider rounds. The first model response
     // requests one read and one real, authorized workspace write.
     steps[0] = ok(calls_body(&[
@@ -1545,7 +1519,7 @@ async fn larger_summary_budget_is_opt_in_versioned_and_still_obeys_the_provider_
     let _serial = serial();
     for (extra, expected) in [("", 4096), ("max_tokens = 768", 768)] {
         let d = tempfile::tempdir().unwrap();
-        let mut steps = initial();
+        let mut steps = history_steps();
         steps.push(ok(text_body("Keep the original amount and await review.")));
         steps.push(ok(text_body("Resumed from the checkpoint.")));
         let srv = start(steps).await;
