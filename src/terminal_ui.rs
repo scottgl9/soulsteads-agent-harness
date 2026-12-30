@@ -171,6 +171,9 @@ struct Turn {
     tools: Vec<Tool>,
     tool_total: usize,
     usage: soulsteads_harness::usage::Totals,
+    usage_verified: bool,
+    usage_selected_session: Option<String>,
+    usage_identity: Option<(String, String)>,
     status: String,
     started: Option<std::time::Instant>,
     elapsed: Option<std::time::Duration>,
@@ -605,7 +608,7 @@ impl View {
         s.push_notice(&text);
         s.dirty = true;
     }
-    pub(crate) fn begin_turn(&self, text: &str) {
+    pub(crate) fn begin_turn(&self, text: &str, selected_session: Option<&str>) {
         let mut s = self.0.lock().unwrap();
         if let Some(t) = s.current.take() {
             s.past.push_back(t);
@@ -621,18 +624,52 @@ impl View {
         s.current = Some(Turn {
             user: safe(text, 4096, true),
             recall_user: recall_text(text),
+            usage_selected_session: selected_session.map(str::to_owned),
             status: "Working".into(),
             started: Some(std::time::Instant::now()),
             ..Turn::default()
         });
         s.dirty = true;
     }
-    pub(crate) fn end_turn(&self, outcome: &str) {
+    pub(crate) fn end_turn(
+        &self,
+        store: &soulsteads_harness::journal::SessionStore,
+        outcome: &Result<soulsteads_harness::RunOutcome, soulsteads_harness::error::HarnessError>,
+    ) {
+        // Only trust the locally selected, admitted turn identity. An outcome
+        // cannot select another session or run for display readback.
+        let identity = {
+            let s = self.0.lock().unwrap();
+            s.current
+                .as_ref()
+                .and_then(|t| t.usage_identity.as_ref())
+                .filter(|(session, run)| {
+                    s.session.as_str() == session.as_str()
+                        && outcome.as_ref().is_ok_and(|o| {
+                            o.session_id.as_str() == session.as_str()
+                                && o.run_id.as_str() == run.as_str()
+                        })
+                })
+                .cloned()
+        };
+        let verified = identity
+            .as_ref()
+            .and_then(|(session, run)| history::History::finished_usage(store, session, run));
         let mut s = self.0.lock().unwrap();
+        let same_session = identity
+            .as_ref()
+            .is_some_and(|(session, _)| s.session.as_str() == session.as_str());
         if let Some(t) = s.current.as_mut() {
+            if let Some(usage) = verified.filter(|_| same_session && t.usage_identity == identity) {
+                t.usage = usage;
+                t.usage_verified = true;
+            }
             if let Some(start) = t.started.take() {
                 t.elapsed = Some(start.elapsed());
-                t.status = outcome.to_owned();
+                t.status = outcome
+                    .as_ref()
+                    .map_or("Failed", |o| o.status.as_str())
+                    .to_owned();
             }
         }
         s.dirty = true;
@@ -1663,10 +1700,24 @@ impl EventSink for View {
                 s.push_notice(&note);
             }
         }
+        let selected_session_matches = s.session == env.session_id;
         let Some(t) = s.current.as_mut() else {
             return;
         };
         match &env.event {
+            Event::RunStarted { .. }
+                if selected_session_matches
+                    && env.check_id.is_none()
+                    && soulsteads_harness::journal::valid_session_id(&env.session_id)
+                    && t.usage_identity.is_none()
+                    && t.usage_selected_session
+                        .as_ref()
+                        .is_none_or(|selected| selected == &env.session_id) =>
+            {
+                if let Some(run) = env.run_id.as_ref().filter(|run| !run.is_empty()) {
+                    t.usage_identity = Some((env.session_id.clone(), run.clone()));
+                }
+            }
             Event::ModelRequest { .. } => {
                 t.delta.clear();
             }
@@ -1675,7 +1726,9 @@ impl EventSink for View {
                 completion_tokens,
                 ..
             } => {
-                t.usage.add(*prompt_tokens, *completion_tokens);
+                if !t.usage_verified {
+                    t.usage.add(*prompt_tokens, *completion_tokens);
+                }
             }
             Event::AssistantDelta { text } if t.delta.len() < MAX_TEXT => {
                 t.delta
@@ -1792,6 +1845,141 @@ impl Turn {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn final_usage_matches_reopen_without_reading_another_session() {
+        use soulsteads_harness::journal::{Record, SessionIdentity, SessionStore};
+        use soulsteads_harness::{RunOutcome, RunStatus};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path(), "tester");
+        let session = "session-0001";
+        let run = "run-0001";
+        let identity = SessionIdentity {
+            provider: "synthetic".into(),
+            endpoint_sha256: "e".into(),
+            model: "fixture".into(),
+            system_sha256: "s".into(),
+            instructions: vec![],
+            workspace: None,
+            tools: vec![],
+        };
+        let write_fixture = |id: &str, worker: u64, checker: u64| {
+            let mut journal = store.create(id, &identity).unwrap();
+            journal
+                .append(&Record::RunStarted {
+                    run_id: run.into(),
+                    system_sha256: "s".into(),
+                })
+                .unwrap();
+            journal
+                .append(&Record::UserMessage {
+                    run_id: run.into(),
+                    content: "fixture".into(),
+                    a2a: None,
+                    images: vec![],
+                })
+                .unwrap();
+            for (ordinal, check_id, input, output) in
+                [(1, None, worker, 3), (2, Some("checker"), checker, 2)]
+            {
+                journal
+                    .append(&Record::ModelUsage {
+                        run_id: run.into(),
+                        ordinal,
+                        check_id: check_id.map(str::to_owned),
+                        prompt_tokens: Some(input),
+                        completion_tokens: Some(output),
+                        details: Default::default(),
+                        served_model: None,
+                    })
+                    .unwrap();
+            }
+            journal
+                .append(&Record::RunFinished {
+                    run_id: run.into(),
+                    status: "completed".into(),
+                    reason: None,
+                    provider_failure: None,
+                    context_limit: None,
+                })
+                .unwrap();
+        };
+        write_fixture(session, 12, 7);
+        // A real second private journal has the same run ID but distinctive
+        // totals. A mismatched outcome must never supply its usage.
+        write_fixture("session-0002", 99, 99);
+        let path = store.path(session).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let other_path = store.path("session-0002").unwrap();
+        let other_bytes = std::fs::read(&other_path).unwrap();
+
+        let view = View::new();
+        view.begin_turn("fixture", Some(session));
+        let emit = |event| {
+            view.emit(&Envelope {
+                seq: 1,
+                ts_ms: 0,
+                session_id: session.into(),
+                run_id: Some(run.into()),
+                check_id: None,
+                event,
+            })
+        };
+        emit(Event::SessionStarted {
+            agent_id: "tester".into(),
+            model: "fixture".into(),
+            resumed: false,
+            repaired_tail: false,
+        });
+        emit(Event::RunStarted {
+            system_sha256: "s".into(),
+        });
+        emit(Event::ModelResponse {
+            turn: 1,
+            content_bytes: 0,
+            tool_calls: 0,
+            finish_reason: None,
+            served_model: None,
+            prompt_tokens: Some(12),
+            completion_tokens: Some(3),
+        });
+        let outcome = |session_id: &str| {
+            Ok(RunOutcome {
+                session_id: session_id.into(),
+                run_id: run.into(),
+                status: RunStatus::Completed,
+                reason: None,
+                final_text: None,
+                turns: 1,
+                tool_calls: 0,
+                error: None,
+            })
+        };
+        view.end_turn(&store, &outcome("session-0002"));
+        {
+            let state = view.0.lock().unwrap();
+            let t = state.current.as_ref().unwrap();
+            assert!(!t.usage_verified);
+            assert_eq!((t.usage.prompt_tokens, t.usage.completion_tokens), (12, 3));
+        }
+        view.end_turn(&store, &outcome(session));
+        let reopened = history::History::load(&store, session).unwrap();
+        let saved = reopened.turns.back().unwrap();
+        let state = view.0.lock().unwrap();
+        let live = state.current.as_ref().unwrap();
+        assert!(live.usage_verified && saved.usage_verified);
+        assert_eq!(
+            (live.usage.prompt_tokens, live.usage.completion_tokens),
+            (19, 5)
+        );
+        assert_eq!(
+            (live.usage.prompt_tokens, live.usage.completion_tokens),
+            (saved.usage.prompt_tokens, saved.usage.completion_tokens)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(other_path).unwrap(), other_bytes);
+    }
 
     #[test]
     fn only_selected_turn_can_have_details_open() {

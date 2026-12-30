@@ -170,7 +170,7 @@ impl Turn {
             line.push_span(Span::styled(time, Style::default().fg(MUTED)));
         }
         let usage = &self.usage;
-        if usage.requests > 0 && usage.unknown_requests == 0 {
+        if usage.requests > 0 && usage.unknown_requests == 0 && self.usage_verified {
             line.push_span(Span::styled(
                 format!(
                     "  ·  {} in / {} out",
@@ -178,11 +178,16 @@ impl Turn {
                 ),
                 Style::default().fg(BLUE),
             ));
-        } else if usage.unknown_requests > 0 {
+        } else if usage.requests > 0 {
             let known = usage.prompt_tokens.saturating_add(usage.completion_tokens);
             if known > 0 {
                 line.push_span(Span::styled(
                     format!("  ·  ≥{known} tokens (partial)"),
+                    Style::default().fg(AMBER),
+                ));
+            } else {
+                line.push_span(Span::styled(
+                    "  ·  tokens unknown",
                     Style::default().fg(AMBER),
                 ));
             }
@@ -478,6 +483,11 @@ mod tests {
         let mut turn = Turn::default();
         turn.usage.add(Some(12), Some(3));
         turn.usage.add(Some(7), Some(2));
+        assert!(turn
+            .status_line(false)
+            .to_string()
+            .contains("≥24 tokens (partial)"));
+        turn.usage_verified = true;
         assert!(turn
             .status_line(false)
             .to_string()
