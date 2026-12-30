@@ -453,7 +453,9 @@ With `approval_waits = true` in `[observation]`, the report also measures
 time between recorded approval requests and decisions, including cancellations.
 The JSON field `approval_waits` gives the number of distinct requests, the
 number measured, their summed milliseconds and the longest measured wait.
-Only pairs in the selected time window contribute duration. Missing decisions,
+Only the first recorded request is counted, and only its first subsequent
+decision is considered. Both must be in the selected time window to contribute
+duration; duplicate observations do not move either timestamp. Missing decisions,
 backwards clock changes and skipped journals can leave gaps. With no measured
 pairs, durations are null. Overlapping waits count separately. Turning on
 observation cannot recover earlier waits or grant permission to run a tool.

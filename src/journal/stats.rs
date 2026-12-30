@@ -81,10 +81,11 @@ pub struct ApprovalWaits {
 
 impl ApprovalWaits {
     fn session(&mut self, records: &[(u128, Record)], selected: impl Fn(u128) -> bool) {
-        // Match in journal order. Only the first request and first subsequent
-        // decision for an attempt count. Never infer a wait from a policy denial.
+        // Match in journal order before applying the reporting window. Repeated
+        // observations cannot make a request or decision look newer than it was.
+        // Never infer a wait from a policy denial without a preceding request.
         let mut requests = BTreeMap::new();
-        for (ts, record) in records.iter().filter(|(ts, _)| selected(*ts)) {
+        for (ts, record) in records {
             match record {
                 Record::ApprovalRequested {
                     run_id,
@@ -92,9 +93,15 @@ impl ApprovalWaits {
                     check_id,
                     ..
                 } => {
-                    requests
-                        .entry((run_id, attempt_id, check_id))
-                        .or_insert(Some(*ts));
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        requests.entry((run_id, attempt_id, check_id))
+                    {
+                        let in_window = selected(*ts);
+                        entry.insert(in_window.then_some(*ts));
+                        if in_window {
+                            self.requests += 1;
+                        }
+                    }
                 }
                 Record::ApprovalDecision {
                     run_id,
@@ -102,9 +109,13 @@ impl ApprovalWaits {
                     check_id,
                     ..
                 } => {
+                    // Consume the first decision even if its timestamp falls
+                    // outside the window or backwards. A duplicate cannot
+                    // turn that unmeasured pair into a valid duration.
                     if let Some(wait) = requests
                         .get_mut(&(run_id, attempt_id, check_id))
                         .and_then(Option::take)
+                        .filter(|_| selected(*ts))
                         .and_then(|start| ts.checked_sub(start))
                     {
                         self.measured += 1;
@@ -115,7 +126,6 @@ impl ApprovalWaits {
                 _ => {}
             }
         }
-        self.requests += requests.len();
     }
 }
 
@@ -417,12 +427,21 @@ mod tests {
                 (3, request("unfinished")),
                 (11, decision("unfinished")),
                 (4, decision("policy")),
+                (0, request("duplicated_before")),
+                (5, request("duplicated_before")),
+                (7, decision("duplicated_before")),
+                (6, request("decided_after")),
+                (12, decision("decided_after")),
+                (8, decision("decided_after")),
+                (9, request("decided_backwards")),
+                (0, decision("decided_backwards")),
+                (10, decision("decided_backwards")),
             ],
             |ts| (1..=10).contains(&ts),
         );
         assert_eq!(
             (waits.requests, waits.measured, waits.total_ms),
-            (2, 0, None)
+            (4, 0, None)
         );
         waits.session(
             &[
@@ -437,7 +456,7 @@ mod tests {
             ],
             |_| true,
         );
-        assert_eq!((waits.requests, waits.measured), (5, 3));
+        assert_eq!((waits.requests, waits.measured), (7, 3));
         assert_eq!((waits.total_ms, waits.longest_ms), (Some(5), Some(3)));
     }
 }
