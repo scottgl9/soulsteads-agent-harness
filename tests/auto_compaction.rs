@@ -5,18 +5,8 @@ mod common;
 use common::*;
 use soulsteads_harness::events::{Envelope, Event};
 use soulsteads_harness::journal::{Record, SessionStore};
-use soulsteads_harness::{Engine, RunRequest, RunStatus};
+use soulsteads_harness::{Engine, RunStatus};
 use tokio_util::sync::CancellationToken;
-
-fn request(sid: Option<&str>, task: &str) -> RunRequest {
-    RunRequest {
-        task: task.into(),
-        session_id: sid.map(str::to_string),
-        ack_interrupted: vec![],
-        allow_instruction_change: false,
-        allow_grants_change: false,
-    }
-}
 
 async fn go(e: &Engine, sid: Option<&str>, task: &str) -> String {
     let out = e
@@ -63,15 +53,6 @@ fn in_run_auto_compaction_is_jsonl_only_and_has_a_stable_json_type() {
         soulsteads_harness::acp::updates_for(&event).is_empty(),
         "no ACP compatibility update is intended"
     );
-}
-
-fn history_steps() -> Vec<Step> {
-    vec![
-        ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
-        ok(text_body("Earlier task done with evidence.")),
-        ok(calls_body(&[("b", "read_file", r#"{"path":"new.txt"}"#)])),
-        ok(text_body("Recent task still has pending operator review.")),
-    ]
 }
 
 fn fs_fixture(s: &Setup<'_>) {

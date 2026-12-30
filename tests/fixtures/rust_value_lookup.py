@@ -62,17 +62,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     binary, root = args.binary.resolve(strict=True), args.output.resolve()
     root.mkdir(mode=0o700)
-    cases = CASES
-    if args.baseline:
-        cases = {case: CASES[case] for case in ("literal", "function", "type")}
-        cases["value"] = VALUE, "error", None, "unexpected read_batch argument", 1
-    results = {case: run_lookup(binary, root / case, case, spec, SOURCE, args.baseline)
-               for case, spec in cases.items()}
+    results = {case: run_lookup(binary, root / case, case, spec, SOURCE)
+               for case, spec in CASES.items()}
     report = {"verified": True, "cases": results, "upstream_requests": 0,
               "loopback_requests": sum(case["provider_requests"] for case in results.values()),
               "binary_sha256": sha256(binary.read_bytes()).hexdigest()}
