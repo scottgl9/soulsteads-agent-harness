@@ -151,12 +151,17 @@ The conversation appears above a fixed multiline composer.
 | Enter | Send the prompt |
 | Alt+Enter | Add a newline |
 | Esc | Cancel the active turn and keep the unsent draft |
+| F1 | Open help without losing your draft |
 | F2 | Expand tool activity |
+| F3 / F4 | Select an older or newer group of calls |
+| F5 | Search tool calls and jump to a result |
 | F9 | Open draft actions |
 | Page Up / Page Down | Scroll the conversation |
+| Ctrl-End | Return to the latest message while scrolled up |
 
-The current source build adjusts the composer and shortcut hints to the terminal
-size. If the view asks for more space, resize the terminal to resume editing.
+F1, F5 and Ctrl-End require the current source build. The composer and
+shortcut hints adjust to the terminal size. If the view asks for more space,
+resize the terminal to resume editing.
 Use Page Down to review approval arguments, then type `yes` and press Enter to
 approve once. Esc declines the request.
 
@@ -167,14 +172,33 @@ piped use do not require `--tui`.
 Reopen a saved session with `chat --tui --session SESSION`. The UI shows
 recent recorded turns and tool activity before starting a model or MCP
 server. Use the session journal for the full record, including unknown tool
-effects. Press F3/F4 to select an older/newer tool group, then F2 to expand
-just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
-press Tab to complete the selected one. Use `/copy` for the latest answer or
-`/copy code` for its last code block. An answerless turn does not hide an earlier
-answer. Copy does not use the clipped display text: exact source is retained up
-to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
+effects. Ctrl-P/Ctrl-N recall prompts. Type `/` to see matching commands,
+use the arrows to choose one and press Tab to complete it. Use `/copy` for
+the latest answer or `/copy code` for its last code block. An answerless turn
+does not hide an earlier answer. Copy uses the exact source retained up to
+64 KiB per visible turn. Clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
+
+### Inspect a tool call
+
+In a current source build, press **F5** to see calls from the loaded turns
+while keeping your draft. Type part of a name or status, or start with
+`/tools read_file`. Press **Tab** to show only calls that need attention,
+including failed, denied and uncertain calls. Press Tab again to see all
+matches. Use the arrows or Page Up and Page Down to select a call. Enter
+expands its turn and highlights the call. Esc returns without jumping.
+Filtering and jumping stay local and never replay a call.
+
+Each turn retains up to 64 call details in the UI. A partial group has
+more in the journal. Icons identify the tool type, and the text gives its
+status. Set `SOULSTEADS_HARNESS_NO_EMOJI=1` if your font cannot display
+the icons. Set `NO_COLOR=1` to turn off terminal colors.
+
+The turn footer sums input and output tokens reported for model responses
+in that turn. A partial count is a lower bound. If usage is unavailable,
+the UI omits the count. For session-wide usage including child sessions
+and compaction, see [context and usage](OPERATIONS.md#context-checkpoints-and-usage).
 
 ### Answer an agent question
 

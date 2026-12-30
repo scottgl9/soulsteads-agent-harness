@@ -54,7 +54,8 @@ impl DetailCoverage {
 }
 
 impl Totals {
-    pub(crate) fn add(&mut self, prompt: Option<u64>, completion: Option<u64>) {
+    /// Count one model response, including any missing usage fields.
+    pub fn add(&mut self, prompt: Option<u64>, completion: Option<u64>) {
         self.requests += 1;
         self.prompt_tokens = self.prompt_tokens.saturating_add(prompt.unwrap_or(0));
         self.completion_tokens = self

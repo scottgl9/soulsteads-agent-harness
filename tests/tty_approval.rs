@@ -664,6 +664,78 @@ async fn modern_chat_uses_real_terminal_and_expands_activity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_tool_browser_filters_and_jumps_without_sending_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(calls_body(&[
+            ("missing", "read_file", r#"{"path":"private-argument.txt"}"#),
+            ("list", "list_dir", r#"{"path":"."}"#),
+        ])),
+        ok(text_body("Finished looking.")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    std::fs::write(setup.workspace().join("private-output.txt"), "hidden").unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_configured(
+        &pty,
+        Some(&setup.config_path()),
+        &setup.home(),
+        true,
+        true,
+        true,
+        &[],
+        |command| {
+            command
+                .env_remove("NO_COLOR")
+                .env_remove("SOULSTEADS_HARNESS_NO_EMOJI");
+        },
+    );
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Check the files\r");
+    assert!(pty.wait_for_rendered("Finished looking.", 10));
+    assert!(pty.wait_for_rendered("1 to review", 5));
+    assert!(pty.wait_for_rendered("tokens (partial)", 5));
+    assert!(pty.wait_for("38;2;", 5));
+    pty.type_bytes(b"Keep my draft\x1bOP"); // F1
+    assert!(pty.wait_for_rendered("Chat help", 5));
+    // Wait for the help footer so the old composer has finished clearing.
+    assert!(pty.wait_for_rendered("PgUp/PgDn · Esc", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Keep my draft", 5));
+    pty.type_bytes(b"\x1b[15~"); // F5
+    assert!(pty.wait_for_rendered("All 1/2", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    assert!(pty.wait_for("📄", 5));
+    pty.type_bytes(b"\t");
+    assert!(pty.wait_for_rendered("Issues 1/1", 5));
+    assert!(pty.wait_for_rendered("read_file", 5));
+    pty.type_bytes(b"ERROR\r");
+    assert!(pty.wait_for_rendered("Keep my draft", 5));
+    assert!(pty.wait_for_rendered("read_file", 5));
+    assert!(pty.wait_for_rendered("error", 5));
+    pty.type_bytes(b"\x01\x0b/t");
+    assert!(pty.wait_for_rendered("/timeline", 5));
+    assert!(pty.wait_for_rendered("/tools", 5));
+    pty.type_bytes(b"\tLiSt\r");
+    assert!(pty.wait_for_rendered("All 1/1", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    assert!(pty.wait_for_rendered("Enter jump", 5));
+    assert!(
+        !pty.rendered_text().contains("read_file"),
+        "{}",
+        pty.rendered_text()
+    );
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    let wire = String::from_utf8_lossy(&pty.text()).into_owned();
+    assert!(!wire.contains("private-argument") && !wire.contains("private-output"));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![
@@ -804,7 +876,7 @@ async fn tui_retry_has_its_own_timeline_entry() {
     let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
     assert!(pty.wait_for("Your session starts here.", 10));
     pty.type_bytes(b"Initial prompt\r");
-    assert!(pty.wait_for("completed ·", 10));
+    assert!(pty.wait_for_rendered("completed ·", 10));
     pty.type_bytes(b"/retry\r");
     assert!(pty.wait_for("requires a receipt-backed Workboard", 10));
     assert!(pty.wait_for("Failed", 3));
@@ -908,6 +980,12 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     assert!(!String::from_utf8_lossy(&pty.text()).contains("read_file"));
     pty.type_bytes(b"\x1bOR\x1bOQ"); // F3 (older), then F2.
     assert!(pty.wait_for("read_file", 3));
+    pty.type_bytes(b"/tools LIST\r");
+    assert!(pty.wait_for_rendered("All 1/1", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    assert!(pty.wait_for_rendered("tokens (partial)", 5));
     pty.type_bytes(b"/copy\r");
     let encoded = soulsteads_harness::image::base64_encode(b"Second saved response.");
     assert!(pty.wait_for(&format!("\x1b]52;c;{encoded}\x1b\\"), 3));
@@ -1011,6 +1089,11 @@ async fn reopen_preserves_interrupted_attempt_and_reports_unknown_effect() {
     let pty = open_pty();
     let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
     assert!(pty.wait_for("tool effect unknown", 10));
+    pty.type_bytes(b"\x1b[15~\t");
+    assert!(pty.wait_for_rendered("Issues 1/1", 5));
+    assert!(pty.wait_for_rendered("! effect unknown", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"\x1bOQ");
     assert!(pty.wait_for("read_file", 3));
     pty.type_bytes(b"/exit\r");
@@ -1338,6 +1421,10 @@ async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_availa
     assert!(pty.wait_for_rendered("Earlier", 5));
     assert!(pty.wait_for_rendered("report start", 5));
     pty.type_bytes(b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~");
+    assert!(pty.wait_for_rendered("report end", 5));
+    pty.type_bytes(b"\x1b[5~\x1b[5~");
+    assert!(pty.wait_for_rendered("Earlier", 5));
+    pty.type_bytes(b"\x1b[1;5F"); // Ctrl-End
     assert!(pty.wait_for_rendered("report end", 5));
     pty.type_bytes(b"/exit\r");
     let (exit, stderr) = finish(child, 10);

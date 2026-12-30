@@ -89,6 +89,7 @@ impl History {
             let run = match rec {
                 Record::UserMessage { run_id, .. }
                 | Record::AssistantMessage { run_id, .. }
+                | Record::ModelUsage { run_id, .. }
                 | Record::RunStarted { run_id, .. }
                 | Record::RunFinished { run_id, .. }
                 | Record::ToolAttempt { run_id, .. }
@@ -117,6 +118,13 @@ impl History {
                     ..
                 } if !text.trim().is_empty() => {
                     t.record_answer(text, false);
+                }
+                Record::ModelUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    t.usage.add(*prompt_tokens, *completion_tokens);
                 }
                 Record::RunStarted { .. } => {
                     run_start.insert(run.as_str(), *ms);

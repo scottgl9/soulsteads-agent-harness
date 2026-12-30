@@ -30,6 +30,7 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+mod activity;
 mod clipboard;
 mod drafts;
 mod history;
@@ -43,6 +44,11 @@ const MUTED: Color = Color::Rgb(150, 167, 188);
 const TEAL: Color = Color::Rgb(108, 225, 196);
 const AMBER: Color = Color::Rgb(248, 201, 111);
 const EDGE: Color = Color::Rgb(100, 137, 187);
+const BLUE: Color = Color::Rgb(133, 196, 255);
+const VIOLET: Color = Color::Rgb(201, 165, 255);
+const GREEN: Color = Color::Rgb(132, 222, 151);
+const RED: Color = Color::Rgb(255, 134, 144);
+const HIGHLIGHT: Color = Color::Rgb(38, 56, 79);
 const MAX_TEXT: usize = 64 * 1024;
 // Keep the latest original answer per retained turn, independently of its render.
 const MAX_COPY_SOURCE: usize = 64 * 1024;
@@ -116,6 +122,8 @@ struct State {
     dirty: bool,
     activity: Option<usize>,
     activity_expanded: bool,
+    focused_tool: Option<usize>,
+    tool_icons: bool,
     reveal_activity: bool,
     saved_summary: Option<String>,
     recall: Option<usize>,
@@ -152,6 +160,7 @@ struct Turn {
     delta: String,
     tools: Vec<Tool>,
     tool_total: usize,
+    usage: soulsteads_harness::usage::Totals,
     status: String,
     started: Option<std::time::Instant>,
     elapsed: Option<std::time::Duration>,
@@ -182,6 +191,7 @@ impl Tool {
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Command guide"),
     ("/find", "Search loaded prompts and replies"),
+    ("/tools", "Filter tool calls by name or status"),
     ("/history", "Search saved conversations in this project"),
     ("/config", "Set up a new local LLM profile"),
     (
@@ -210,9 +220,52 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/ack", "Acknowledge an uncertain attempt"),
     ("/exit", "Leave chat"),
 ];
+
+fn render_commands(
+    frame: &mut ratatui::Frame<'_>,
+    suggestions: ratatui::layout::Rect,
+    commands: &[(&str, &str)],
+    choice: usize,
+) {
+    if suggestions.height > 0 && !commands.is_empty() {
+        let count = usize::from(suggestions.height);
+        let width = commands
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or_default();
+        let offset = choice
+            .saturating_sub(count / 2)
+            .min(commands.len().saturating_sub(count));
+        for (row, (name, description)) in commands.iter().skip(offset).take(count).enumerate() {
+            let active = offset + row == choice;
+            let mark = if active { "›" } else { " " };
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" {mark} {name:<width$} "),
+                    Style::default().fg(if active { TEAL } else { BLUE }),
+                ),
+                Span::styled(
+                    *description,
+                    Style::default().fg(if active { INK } else { MUTED }),
+                ),
+            ]);
+            let style = if active {
+                Style::default().bg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let mut rect = suggestions;
+            rect.y += row as u16;
+            rect.height = 1;
+            frame.render_widget(Paragraph::new(line).style(style), rect);
+        }
+    }
+}
+
 fn editor() -> TextArea<'static> {
     let mut e = TextArea::default();
-    e.set_block(block(" Compose ", EDGE));
+    e.set_placeholder_style(Style::default().fg(MUTED));
     e.set_cursor_line_style(Style::default());
     e.set_style(Style::default().fg(INK));
     e.set_placeholder_text("Message the agent…");
@@ -223,7 +276,10 @@ fn block(title: &str, color: Color) -> Block<'_> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color))
-        .title(title)
+        .title(Span::styled(
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ))
 }
 
 fn safe(s: &str, max: usize, multiline: bool) -> String {
@@ -263,6 +319,8 @@ impl View {
             dirty: true,
             activity: None,
             activity_expanded: false,
+            focused_tool: None,
+            tool_icons: std::env::var_os("SOULSTEADS_HARNESS_NO_EMOJI").is_none(),
             reveal_activity: false,
             saved_summary: None,
             recall: None,
@@ -515,6 +573,7 @@ impl View {
         s.draft_menu = None;
         s.draft_review_pending = false;
         s.activity = None;
+        s.focused_tool = None;
         s.activity_expanded = false;
         s.reveal_activity = false;
         s.transcript_panel = None;
@@ -547,6 +606,7 @@ impl View {
         s.notices.clear();
         s.scroll = 0;
         s.activity = None;
+        s.focused_tool = None;
         s.activity_expanded = false;
         s.current = Some(Turn {
             user: safe(text, 4096, true),
@@ -770,6 +830,14 @@ impl View {
             }
             match panel.input(&input) {
                 transcript::Action::Keep => return Ok(None),
+                transcript::Action::Jump(turn, tool) => {
+                    s.transcript_panel = None;
+                    s.activity = Some(turn);
+                    s.activity_expanded = true;
+                    s.focused_tool = Some(tool);
+                    s.reveal_activity = true;
+                    return Ok(None);
+                }
                 transcript::Action::Draft(text) => {
                     discard_review_typeahead()?;
                     s.transcript_panel = None;
@@ -797,9 +865,11 @@ impl View {
                 }
                 match k.code {
                     _ if interrupt(k) => interrupt_process(),
+                    KeyCode::F(1) => s.transcript_panel = Some(transcript::Panel::help()),
                     KeyCode::F(2) => s.toggle_activity(),
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
+                    KeyCode::F(5) => s.transcript_panel = Some(transcript::Panel::tools("")),
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::F(7) => return Ok(Some("/model".into())),
                     KeyCode::F(8) => return Ok(Some("/storage".into())),
@@ -831,6 +901,9 @@ impl View {
                         s.editor.insert_str(command);
                         s.editor.insert_str(" ");
                         s.command_choice = 0;
+                    }
+                    KeyCode::End if k.modifiers == KeyModifiers::CONTROL && s.scroll > 0 => {
+                        s.scroll = 0;
                     }
                     KeyCode::PageUp => s.scroll = s.scroll.saturating_add(s.scroll_step()),
                     KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(s.scroll_step()),
@@ -864,6 +937,15 @@ impl View {
                             "/copy" => {
                                 let note = s.copy_latest(&text);
                                 s.push_notice(&note);
+                                return Ok(None);
+                            }
+                            "/tools" => {
+                                let query = text
+                                    .trim_start()
+                                    .strip_prefix("/tools")
+                                    .unwrap_or("")
+                                    .trim();
+                                s.transcript_panel = Some(transcript::Panel::tools(query));
                                 return Ok(None);
                             }
                             "/find" => {
@@ -1092,6 +1174,7 @@ impl State {
 
     fn toggle_activity(&mut self) {
         if let Some(i) = self.selected_activity() {
+            self.focused_tool = None;
             self.activity = Some(i);
             self.activity_expanded = !self.activity_expanded;
             self.reveal_activity = true;
@@ -1120,6 +1203,7 @@ impl State {
             choices.into_iter().rev().find(|j| *j < i)
         }
         .unwrap_or(i);
+        self.focused_tool = None;
         self.activity = Some(next);
         if next != i {
             self.activity_expanded = false;
@@ -1179,7 +1263,7 @@ impl State {
         let selected = self.selected_activity();
         let expanded = self.expanded_activity();
         let commands = self.commands();
-        let suggestion = commands.get(self.command_choice.min(commands.len().saturating_sub(1)));
+        self.command_choice = self.command_choice.min(commands.len().saturating_sub(1));
         let Some(screen) = self.screen.as_mut() else {
             return Ok(());
         };
@@ -1220,7 +1304,11 @@ impl State {
                     2 + u16::from(show_profile) + u16::from(self.saved_summary.is_some()),
                 ),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(suggestion.is_some() && self.review.is_none())),
+                Constraint::Length(if self.review.is_none() {
+                    (commands.len() as u16).min((area.height / 5).clamp(1, 5))
+                } else {
+                    0
+                }),
                 Constraint::Length(composer_rows),
                 Constraint::Length(footer_rows),
             ])
@@ -1234,14 +1322,12 @@ impl State {
             let mut title = Vec::new();
             if !compact {
                 title.push(Span::styled(
-                    "  SOULSTEADS  /  HARNESS   ",
+                    "  ◆ SOULSTEADS  /  HARNESS   ",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 ));
             }
-            title.push(Span::styled(
-                format!("Model: {model}"),
-                Style::default().fg(INK),
-            ));
+            title.push(Span::styled("Model: ", Style::default().fg(MUTED)));
+            title.push(Span::styled(model, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
             let workspace = if compact && self.workspace.starts_with('/') {
                 self.workspace
                     .rsplit('/')
@@ -1323,6 +1409,8 @@ impl State {
                     frame,
                     body.union(suggestions).union(composer).union(footer),
                     self.past.iter().chain(self.current.iter()),
+                    self.tool_icons,
+                    self.display.show_elapsed,
                 );
                 return;
             }
@@ -1333,7 +1421,8 @@ impl State {
                 let [details, hint] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(hint_rows)])
                         .areas(available);
-                let p = Paragraph::new(a.detail.as_str())
+                let review_text = review::Review::text(a.title, &a.detail);
+                let p = Paragraph::new(review_text)
                     .wrap(Wrap { trim: false })
                     .style(Style::default().fg(INK));
                 let height = details.height.saturating_sub(2);
@@ -1377,7 +1466,10 @@ impl State {
             let mut lines = Vec::new();
             let mut activity_line = None;
             for (i, t) in self.past.iter().chain(self.current.iter()).enumerate() {
-                lines.push(styled("YOU  ", AMBER).right_aligned());
+                lines.push(Line::from(vec![
+                    Span::styled(format!("T{}  ", i + 1), Style::default().fg(MUTED)),
+                    Span::styled("YOU  ", Style::default().fg(VIOLET).add_modifier(Modifier::BOLD)),
+                ]).right_aligned());
                 lines.extend(
                     t.user
                         .lines()
@@ -1386,40 +1478,19 @@ impl State {
                 lines.push(Line::default());
                 if t.tool_total > 0 {
                     let is_expanded = expanded == Some(i);
-                    let chevron = if is_expanded { "▾" } else { "▸" };
                     let is_selected = selected == Some(i);
+                    let focus = self.focused_tool.filter(|_| is_expanded);
                     if is_selected {
-                        activity_line = Some(lines.len());
+                        activity_line = Some(lines.len() + focus.map_or(0, |index| index + 1));
                     }
-                    let title = format!(
-                        "  {chevron} Activity · {} tool call{}{}",
-                        t.tool_total,
-                        if t.tool_total == 1 { "" } else { "s" },
-                        if is_selected { " · F2" } else { "" },
-                    );
-                    lines.push(styled(title, if is_selected { TEAL } else { MUTED }));
+                    lines.push(t.summary(is_selected, is_expanded, self.tool_icons));
                     if is_expanded {
-                        lines.extend(t.tools.iter().map(|tool| {
-                            let time = if self.display.show_elapsed {
-                                duration_label(
-                                    tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
-                                )
-                            } else {
-                                String::new()
-                            };
-                            styled(
-                                format!("    ├─ {}  ·  {}{time}", tool.name, tool.status),
-                                MUTED,
-                            )
-                        }));
-                        if t.tool_total > t.tools.len() {
-                            lines.push(styled("    └─ More in the session journal", MUTED));
-                        }
+                        lines.extend(t.details(focus, self.tool_icons, self.display.show_elapsed));
                     }
                     lines.push(Line::default());
                 }
                 if !t.messages.is_empty() || !t.delta.is_empty() {
-                    lines.push(styled("  HARNESS", TEAL));
+                    lines.push(styled("  HARNESS", TEAL).style(Style::default().add_modifier(Modifier::BOLD)));
                     for text in t
                         .messages
                         .iter()
@@ -1433,20 +1504,24 @@ impl State {
                         }
                     }
                 }
-                let time = if self.display.show_elapsed {
-                    duration_label(t.elapsed.or_else(|| t.started.map(|a| a.elapsed())))
-                } else {
-                    String::new()
-                };
-                lines.push(styled(format!("  ── {}{time} ──", t.status), MUTED));
+                lines.push(t.status_line(self.display.show_elapsed));
                 lines.push(Line::default());
             }
             if lines.is_empty() {
                 lines.extend([
                     Line::default(),
-                    styled("  Your session starts here.", INK),
-                    styled("  Ask a question or type /help for commands.", MUTED),
+                    styled("  Your session starts here.", INK).style(Style::default().add_modifier(Modifier::BOLD)),
+                    styled("  Ask a question or type / for commands.", MUTED),
                 ]);
+                if body.height >= 9 && self.notices.is_empty() {
+                    lines.push(Line::default());
+                    for (key, label) in [("F5", "Inspect tool calls"), ("F6", "Resume a session"), ("F9", "Manage drafts")] {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {key}  "), Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+                            Span::styled(label, Style::default().fg(INK)),
+                        ]));
+                    }
+                }
             }
             for text in &self.notices {
                 lines.extend(text.lines().map(|l| styled(format!("  {l}"), AMBER)));
@@ -1479,40 +1554,50 @@ impl State {
             if let Some(row) = marker {
                 let start = max - self.scroll;
                 if row < start || row >= start.saturating_add(body.height) {
-                    self.scroll = max.saturating_sub(row.saturating_sub(2));
+                    self.scroll = max.saturating_sub(row.saturating_sub(body.height.saturating_sub(1).min(2)));
                 }
             }
             frame.render_widget(p.scroll((max - self.scroll, 0)), body);
-            if let Some((name, description)) = suggestion {
-                frame.render_widget(
-                    Paragraph::new(styled(
-                        format!("  {name}  ·  {description}  (↑/↓ choose, Tab complete)"),
-                        TEAL,
-                    )),
-                    suggestions,
-                );
-            }
-            frame.render_widget(&self.editor, composer);
-            let hints = if footer.width >= 98 {
-                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · F8 storage · F9 drafts · /help"
+            render_commands(frame, suggestions, &commands, self.command_choice);
+            let (label, accent) = if model_mismatch {
+                (" Compose · choose model ", AMBER)
+            } else if working {
+                (" Compose · queue ", BLUE)
+            } else if self.literal_draft {
+                (" Compose · literal ", VIOLET)
             } else {
-                "  Enter send · Ctrl-F find · F6 sessions · F7 models · F9 drafts · /help"
+                (" Compose ", TEAL)
             };
-            let footer_text = if working && compact {
+            self.editor.set_block(block(label, accent));
+            frame.render_widget(&self.editor, composer);
+            let hints = if footer.width >= 104 {
+                "  Enter send · Ctrl-F find · F2 activity · F5 tools · F6 sessions · F7 models · F8 storage · F9 drafts"
+            } else if footer.width >= 86 {
+                "  Enter send · Ctrl-F find · F2 activity · F5 tools · F6 sessions · F9 drafts · F1 help"
+            } else {
+                "  Enter send · Ctrl-F find · F5 tools · F6 sessions · F1 help"
+            };
+            let footer_text = if !commands.is_empty() {
+                if compact {
+                    "↑/↓ choose · Tab complete".into()
+                } else {
+                    format!("  ↑/↓ choose · Tab complete · {}/{} commands", self.command_choice + 1, commands.len())
+                }
+            } else if working && compact {
                 "Esc cancel · Enter queue".into()
             } else if working {
-                "  Esc cancel · Enter queue · F2 activity · PgUp/PgDn scroll".into()
+                "  Esc cancel · Enter queue · F2 activity · F5 tools · PgUp/PgDn scroll".into()
             } else if model_mismatch && compact && footer.height > 1 {
                 "Choose the saved model to send\nF6 sessions · F7 models".into()
             } else if model_mismatch {
                 "F7 choose saved model · F6 sessions".into()
-            } else if self.scroll > 0 && compact {
-                "Earlier · PgDn for latest".into()
+            } else if self.scroll > 0 {
+                "Earlier · Ctrl-End latest".into()
             } else if compact && footer.height > 1 {
                 "Enter send · Alt+Enter ↵\nF9 drafts · Ctrl-F find · /help".into()
             } else if compact {
                 "Enter send · Ctrl-F find".into()
-            } else if !self.session.is_empty() && footer.width >= 96 {
+            } else if !self.session.is_empty() && usize::from(footer.width) >= hints.len() + 11 {
                 format!(
                     "{hints} · {}",
                     self.session.chars().take(8).collect::<String>()
@@ -1521,7 +1606,7 @@ impl State {
                 hints.into()
             };
             frame.render_widget(
-                Paragraph::new(footer_text).style(Style::default().fg(MUTED)),
+                Paragraph::new(footer_text).style(Style::default().fg(if !commands.is_empty() { TEAL } else if model_mismatch { AMBER } else { MUTED })),
                 footer,
             );
         })?;
@@ -1574,6 +1659,13 @@ impl EventSink for View {
         match &env.event {
             Event::ModelRequest { .. } => {
                 t.delta.clear();
+            }
+            Event::ModelResponse {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                t.usage.add(*prompt_tokens, *completion_tokens);
             }
             Event::AssistantDelta { text } if t.delta.len() < MAX_TEXT => {
                 t.delta
