@@ -195,10 +195,12 @@ more in the journal. Icons identify the tool type, and the text gives its
 status. Set `SOULSTEADS_HARNESS_NO_EMOJI=1` if your font cannot display
 the icons. Set `NO_COLOR=1` to turn off terminal colors.
 
-The turn footer sums input and output tokens reported for model responses
-in that turn. A partial count is a lower bound. If usage is unavailable,
-the UI omits the count. For session-wide usage including child sessions
-and compaction, see [context and usage](OPERATIONS.md#context-checkpoints-and-usage).
+The turn footer sums input and output tokens reported for that turn,
+including completion checks. While a turn is running or its usage cannot
+be fully verified, a partial count is a lower bound. The footer shows
+`tokens unknown` if usage is missing and no tokens are known. For
+session-wide usage including child sessions and compaction, see
+[context and usage](OPERATIONS.md#context-checkpoints-and-usage).
 
 ### Answer an agent question
 

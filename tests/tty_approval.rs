@@ -736,6 +736,58 @@ async fn tui_tool_browser_filters_and_jumps_without_sending_the_draft() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_reopening_preserves_turn_usage_with_a_completion_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = "The fixture answer is ready.";
+    let decision = r#"{"decision":"complete","reason":"answered","evidence":[{"ref":"final_message","claim":"contains the requested answer"}]}"#;
+    let mut checker_reply: serde_json::Value = serde_json::from_str(&text_body(decision)).unwrap();
+    checker_reply["usage"] = serde_json::json!({"prompt_tokens":30,"completion_tokens":7});
+    let server = start(vec![ok(text_body(answer)), ok(checker_reply.to_string())]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    setup.extra_toml = "[hooks.before_stop]\nenabled = true\nprompt = \"Check the answer.\"\n";
+    let config = setup.config_path();
+    let home = setup.home();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &config, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Give the fixture answer.\r");
+    assert!(pty.wait_for_rendered(answer, 5));
+    assert!(pty.wait_for_rendered("completed", 5));
+    assert!(pty.wait_for_rendered("31 in / 8 out", 5));
+    pty.type_bytes(b"/exit\r");
+    let (exit, stderr) = finish(child, 5);
+    assert_eq!(exit, Some(0), "{stderr}");
+
+    let mut journals = std::fs::read_dir(home.join("agents/tester/sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
+    let journal = journals.next().unwrap();
+    assert!(journals.next().is_none());
+    let session = journal.file_stem().unwrap().to_str().unwrap();
+    let saved = std::fs::read_to_string(&journal).unwrap();
+    assert!(saved.lines().any(|line| {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        record["kind"] == "model_usage"
+            && record["check_id"].is_string()
+            && record["prompt_tokens"] == 30
+            && record["completion_tokens"] == 7
+    }));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &config, &home, true, true, true, Some(session));
+    assert!(pty.wait_for_rendered(answer, 5));
+    assert!(pty.wait_for_rendered("31 in / 8 out", 5));
+    pty.type_bytes(b"/exit\r");
+    let (exit, stderr) = finish(child, 5);
+    assert_eq!(exit, Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), saved);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![
