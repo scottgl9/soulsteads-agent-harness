@@ -11,7 +11,7 @@ from threading import Thread
 from time import monotonic
 
 from nh1_evidence_kind_filter import FILES, Peer, qualify
-from nh1_run_scoped_evidence import WAIT
+from scripted_provider import WAIT
 
 
 def compare(candidate, baseline, root, expect_gap_read):

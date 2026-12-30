@@ -14,8 +14,7 @@ import sys
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from nh1_run_scoped_evidence import tool_call, tool_result
-from scripted_provider import MODEL, ScriptedRequestHandler, response
+from scripted_provider import MODEL, ScriptedRequestHandler, response, tool_call, tool_result
 
 WAIT = 8
 FIRST = "Start the allowlisted fixture job and keep the run open."
