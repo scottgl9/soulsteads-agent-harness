@@ -72,6 +72,54 @@ pub struct ToolRow {
 }
 
 #[derive(Default, Serialize)]
+pub struct ApprovalWaits {
+    pub requests: usize,
+    pub measured: usize,
+    pub total_ms: Option<u128>,
+    pub longest_ms: Option<u128>,
+}
+
+impl ApprovalWaits {
+    fn session(&mut self, records: &[(u128, Record)], selected: impl Fn(u128) -> bool) {
+        // Match in journal order. Only the first request and first subsequent
+        // decision for an attempt count. Never infer a wait from a policy denial.
+        let mut requests = BTreeMap::new();
+        for (ts, record) in records.iter().filter(|(ts, _)| selected(*ts)) {
+            match record {
+                Record::ApprovalRequested {
+                    run_id,
+                    attempt_id,
+                    check_id,
+                    ..
+                } => {
+                    requests
+                        .entry((run_id, attempt_id, check_id))
+                        .or_insert(Some(*ts));
+                }
+                Record::ApprovalDecision {
+                    run_id,
+                    attempt_id,
+                    check_id,
+                    ..
+                } => {
+                    if let Some(wait) = requests
+                        .get_mut(&(run_id, attempt_id, check_id))
+                        .and_then(Option::take)
+                        .and_then(|start| ts.checked_sub(start))
+                    {
+                        self.measured += 1;
+                        self.total_ms = Some(self.total_ms.unwrap_or(0).saturating_add(wait));
+                        self.longest_ms = Some(self.longest_ms.unwrap_or(0).max(wait));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.requests += requests.len();
+    }
+}
+
+#[derive(Default, Serialize)]
 pub struct Report {
     pub from_ms: Option<u128>,
     pub through_ms: u128,
@@ -86,6 +134,7 @@ pub struct Report {
     pub compactions_without_decoded_response: usize,
     pub usage: Totals,
     pub tool_counts: ToolCounts,
+    pub approval_waits: ApprovalWaits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +190,7 @@ impl Aggregate {
             return;
         }
         self.report.sessions += 1;
+        self.report.approval_waits.session(records, by_time);
         let (_, failures) = ModelFailureCoverage::session_and_runs(observed.clone());
         let completed_compactions: BTreeSet<_> = observed
             .clone()
@@ -333,4 +383,61 @@ pub fn collect(store: &SessionStore, options: &Options<'_>) -> Result<Report, Ha
     }
     aggregate.report.coverage.scan_limited |= bytes_left == 0;
     Ok(aggregate.finish(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_waits_reject_duplicate_unpaired_and_backwards_samples() {
+        let request = |id: &str| Record::ApprovalRequested {
+            run_id: "run".into(),
+            attempt_id: id.into(),
+            effect: "write".into(),
+            check_id: None,
+        };
+        let decision = |id: &str| Record::ApprovalDecision {
+            run_id: "run".into(),
+            attempt_id: id.into(),
+            check_id: None,
+            call_id: "call".into(),
+            tool: "write".into(),
+            decision: "allow".into(),
+            source: "test".into(),
+            reason: None,
+        };
+        let mut waits = ApprovalWaits::default();
+        waits.session(
+            &[
+                (0, request("before")),
+                (1, decision("before")),
+                (2, request("clock")),
+                (1, decision("clock")),
+                (3, request("unfinished")),
+                (11, decision("unfinished")),
+                (4, decision("policy")),
+            ],
+            |ts| (1..=10).contains(&ts),
+        );
+        assert_eq!(
+            (waits.requests, waits.measured, waits.total_ms),
+            (2, 0, None)
+        );
+        waits.session(
+            &[
+                (5, request("one")),
+                (6, request("one")),
+                (7, decision("one")),
+                (8, decision("one")),
+                (9, request("two")),
+                (12, decision("two")),
+                (12, request("immediate")),
+                (12, decision("immediate")),
+            ],
+            |_| true,
+        );
+        assert_eq!((waits.requests, waits.measured), (5, 3));
+        assert_eq!((waits.total_ms, waits.longest_ms), (Some(5), Some(3)));
+    }
 }

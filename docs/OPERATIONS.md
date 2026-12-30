@@ -449,6 +449,15 @@ filter, the scan covers all retained records up to the time it starts.
 row. `--tools` shows recorded tool names and outcomes. Each breakdown shows
 up to ten rows by default. Use `--limit` to change that.
 
+With `approval_waits = true` in `[observation]`, the report also measures
+time between recorded approval requests and decisions, including cancellations.
+The JSON field `approval_waits` gives the number of distinct requests, the
+number measured, their summed milliseconds and the longest measured wait.
+Only pairs in the selected time window contribute duration. Missing decisions,
+backwards clock changes and skipped journals can leave gaps. With no measured
+pairs, durations are null. Overlapping waits count separately. Turning on
+observation cannot recover earlier waits or grant permission to run a tool.
+
 Token totals use the counts the provider returned. The report shows
 responses with missing fields, runs whose usage may be incomplete and
 compaction gaps separately. The tool breakdown counts actual journaled
