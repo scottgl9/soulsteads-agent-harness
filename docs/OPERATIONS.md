@@ -653,6 +653,39 @@ and origin are still useful identifiers for private deployments. The
 JSON report is versioned and uses fixed diagnostic codes. An unavailable
 profile or failed requested check gives a nonzero exit status.
 
+#### Check connections before moving an agent
+
+Run this in the account and environment that will run Harness on the new machine.
+
+```sh
+soulsteads-harness --config agent.toml doctor --connections --json
+```
+
+Look for `ready: true` and review the `connections` rows. Omit `--json` for
+a terminal summary. Each role has a one-based index. MCP rows follow the
+loaded server order, including resolved plugins after the profile entries.
+A2A peers follow sorted alias order. The rows omit names and addresses.
+Keep the full report private because the provider section includes the
+model and origin.
+
+| Scope | Check on the destination |
+| --- | --- |
+| `process` | The client must be able to start the stdio executable locally. Review its arguments and explicit `env_pass` list. |
+| `loopback` | The client needs a listener in its own network namespace. This includes A2A peers and the optional A2A listener. |
+| `network` | Review the network route and TLS trust from the client. A DNS name other than localhost falls here even if it resolves locally. |
+
+This offline check exits nonzero for a plaintext network model endpoint,
+missing stdio environment variables, unusable static MCP headers, or missing
+or invalid configured A2A tokens. Check the row marked `missing_or_invalid`.
+The check covers all configured integrations, including optional peers.
+Ordinary doctor and session behavior stay unchanged.
+
+`custom_ca` reports a configured CA file. No certificate, OAuth slot,
+executable, DNS answer, listening socket or protocol exchange is verified.
+The check never launches MCP or A2A and cannot be combined with `--live`.
+
+#### Probe a model
+
 `--live` makes one bounded synthetic text request. To check individual
 features, name them explicitly.
 

@@ -293,3 +293,112 @@ async fn gemini_profile_reports_supported_streaming_and_rejects_vision() {
     assert!(!unsupported.contains(&json!("streaming")));
     assert!(server.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn connections_distinguish_host_local_dependencies_without_contact_or_identifiers() {
+    let server = start(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.extra_toml = r#"
+[[mcp_servers]]
+name = "private-worker"
+transport = "stdio"
+command = "/no/such/private-command"
+env_pass = ["HARNESS_DOCTOR_FIXTURE_KEY"]
+
+[[mcp_servers]]
+name = "private-board"
+transport = "http"
+url = "https://localhost.private.invalid/PRIVATE-ROUTE"
+header_value_env = "HARNESS_DOCTOR_FIXTURE_KEY"
+ca_file = "PRIVATE-CA"
+
+[[mcp_servers]]
+name = "private-local"
+transport = "http"
+url = "http://[::1]:8080/PRIVATE-ROUTE"
+"#;
+    let path = setup.config_path();
+    let result = report(
+        &doctor(&path, &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(
+        result["connections"],
+        json!([
+            {"role":"provider","index":1,"transport":"http","scope":"loopback","security":"plaintext","environment":"not_required"},
+            {"role":"mcp","index":1,"transport":"stdio","scope":"process","security":"local","environment":"available"},
+            {"role":"mcp","index":2,"transport":"streamable-http","scope":"network","security":"custom_ca","environment":"available"},
+            {"role":"mcp","index":3,"transport":"streamable-http","scope":"loopback","security":"plaintext","environment":"not_required"}
+        ])
+    );
+    let rendered = result.to_string();
+    assert!(!rendered.to_lowercase().contains("private"));
+    assert!(!rendered.contains("HARNESS_DOCTOR_FIXTURE_KEY"));
+    let conflict = doctor(&path, &setup.home(), &["--connections", "--live"]).await;
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().exists());
+}
+
+#[tokio::test]
+async fn connections_fail_locally_for_missing_integration_settings_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "https://router.example.invalid/v1");
+    setup.extra_toml = r#"
+[[mcp_servers]]
+name = "private"
+transport = "http"
+url = "https://private.invalid/mcp"
+header_value_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+
+[[mcp_servers]]
+name = "worker"
+transport = "stdio"
+command = "false"
+env_pass = ["HARNESS_DOCTOR_PRIVATE_MISSING"]
+
+[a2a]
+enabled = true
+token_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+[a2a_peers.private]
+address = "127.0.0.1:8470"
+token_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+"#;
+    let path = setup.config_path();
+    let default = report(&doctor(&path, &setup.home(), &[]).await, true);
+    assert!(default.get("connections").is_none());
+    let result = report(
+        &doctor(&path, &setup.home(), &["--connections"]).await,
+        false,
+    );
+    let entries = result["connections"].as_array().unwrap();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0]["security"], "tls");
+    assert_eq!(entries[3]["role"], "a2a_peer");
+    assert_eq!(entries[4]["role"], "a2a_listener");
+    assert!(entries[1..]
+        .iter()
+        .all(|e| e["environment"] == "missing_or_invalid"));
+    assert!(!result.to_string().to_lowercase().contains("private"));
+    assert!(result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "integration_environment_unavailable"));
+}
+
+#[tokio::test]
+async fn connections_flag_a_plaintext_network_provider_without_a_live_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "http://router.example.invalid/v1");
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        false,
+    );
+    assert!(result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "network_plaintext"));
+}
