@@ -17,6 +17,7 @@ async fn doctor(profile: &Path, home: &Path, opts: &[&str]) -> Output {
         .args(["doctor", "--json"])
         .args(opts)
         .env("HARNESS_DOCTOR_FIXTURE_KEY", "PRIVATE-FIXTURE-CREDENTIAL")
+        .env("HARNESS_DOCTOR_INVALID_KEY", "PRIVATE-FIXTURE\nINVALID")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1")
         .output()
@@ -401,4 +402,69 @@ async fn connections_flag_a_plaintext_network_provider_without_a_live_request() 
         .unwrap()
         .iter()
         .any(|f| f["code"] == "network_plaintext"));
+}
+
+#[tokio::test]
+async fn connections_accept_mapped_loopback_for_chat_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "http://[::ffff:127.0.0.1]:1/v1");
+    setup.provider_extra = "api_key_env = 'HARNESS_DOCTOR_FIXTURE_KEY'";
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(result["connections"][0]["scope"], "loopback");
+    assert_eq!(result["connections"][0]["security"], "plaintext");
+    assert_eq!(result["connections"][0]["environment"], "available");
+    assert!(!setup.home().exists());
+}
+
+#[tokio::test]
+async fn connections_keep_accepting_unauthenticated_localhost_with_root_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "http://localhost.:1/v1");
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(result["connections"][0]["scope"], "loopback");
+    assert_eq!(result["connections"][0]["environment"], "not_required");
+}
+
+#[tokio::test]
+async fn connections_check_provider_header_credentials_without_contact_or_disclosure() {
+    let server = start(vec![]).await;
+    for kind in [
+        "openai-compat",
+        "openai-responses",
+        "anthropic-messages",
+        "gemini-generate-content",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (valid, env) in [
+            (true, "HARNESS_DOCTOR_FIXTURE_KEY"),
+            (false, "HARNESS_DOCTOR_INVALID_KEY"),
+        ] {
+            let profile = format!("kind = '{kind}'\napi_key_env = '{env}'");
+            let mut setup = Setup::new(dir.path(), &server.url);
+            setup.provider_extra = &profile;
+            let result = report(
+                &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+                valid,
+            );
+            assert_eq!(result["ready"], valid);
+            assert_eq!(
+                result["connections"][0]["environment"],
+                if valid {
+                    "available"
+                } else {
+                    "missing_or_invalid"
+                }
+            );
+            assert!(!result.to_string().contains("PRIVATE-FIXTURE"));
+            assert!(!result.to_string().contains(env));
+            assert!(!setup.home().exists());
+        }
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
 }

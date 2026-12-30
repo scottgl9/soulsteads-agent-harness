@@ -270,8 +270,12 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
             cfg.kind.as_deref(),
             Some("openai-responses" | "anthropic-messages" | "gemini-generate-content")
         );
-    let has_credential = credential.as_ref().is_ok_and(Option::is_some);
     let credential = credential.ok().flatten();
+    let has_credential = credential.is_some();
+    let invalid_credential = args.connections
+        && adapter
+            .zip(credential.as_deref())
+            .is_some_and(|(kind, value)| provider::credential_header(kind, value).is_err());
     let origin = endpoint.as_deref().and_then(visible_origin);
     let safe_model = model
         .as_deref()
@@ -303,7 +307,9 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
                 .as_deref()
                 .is_some_and(|value| host.contains(value.trim()))
         }),
-        credential: if has_credential {
+        credential: if invalid_credential {
+            "missing_or_invalid"
+        } else if has_credential {
             "available"
         } else if credential_required {
             "missing"
@@ -321,8 +327,9 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
         inspect_connections(
             config,
             origin.as_deref(),
+            adapter,
             credential_required,
-            has_credential,
+            has_credential && !invalid_credential,
             report,
         );
     }
@@ -360,7 +367,14 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
             "Checked the configured destination locally.",
         );
     }
-    if credential_required && !has_credential {
+    if invalid_credential {
+        report.finding(
+            "credential",
+            "blocked",
+            "credential_invalid",
+            "Set a credential that the selected provider can use in an HTTP header.",
+        );
+    } else if credential_required && !has_credential {
         report.finding(
             "credential",
             "blocked",
@@ -480,11 +494,15 @@ struct Connection {
     environment: &'static str,
 }
 
-fn http_placement(raw: Option<&str>, pinned: bool) -> (&'static str, &'static str) {
+fn http_placement(
+    raw: Option<&str>,
+    pinned: bool,
+    is_loopback: fn(&reqwest::Url) -> bool,
+) -> (&'static str, &'static str) {
     let Some(url) = raw.and_then(|u| reqwest::Url::parse(u).ok()) else {
         return ("unknown", "unknown");
     };
-    let scope = if crate::config::host_is_loopback(&url) {
+    let scope = if is_loopback(&url) {
         "loopback"
     } else {
         "network"
@@ -508,12 +526,21 @@ fn environment(required: bool, available: bool) -> &'static str {
 fn inspect_connections(
     config: &Config,
     origin: Option<&str>,
+    adapter: Option<ProviderKind>,
     credential_required: bool,
     has_credential: bool,
     report: &mut Report,
 ) {
     use crate::config::McpTransport;
-    let (scope, security) = http_placement(origin, false);
+    let provider_loopback: fn(&reqwest::Url) -> bool = match (adapter, credential_required) {
+        (Some(ProviderKind::ChatCompletions), true) => provider::chat_host_is_loopback,
+        (Some(ProviderKind::ChatCompletions), false) => |url| {
+            // Keep recognizing localhost. for unauthenticated Chat Completions.
+            provider::chat_host_is_loopback(url) || crate::config::host_is_loopback(url)
+        },
+        _ => crate::config::host_is_loopback,
+    };
+    let (scope, security) = http_placement(origin, false, provider_loopback);
     report.connections.push(Connection {
         role: "provider",
         index: 1,
@@ -544,8 +571,11 @@ fn inspect_connections(
                 )
             }
             McpTransport::Http => {
-                let (scope, security) =
-                    http_placement(server.url.as_deref(), server.ca_file.is_some());
+                let (scope, security) = http_placement(
+                    server.url.as_deref(),
+                    server.ca_file.is_some(),
+                    crate::config::host_is_loopback,
+                );
                 let env = if server.oauth_slot.is_some() {
                     "oauth_unchecked"
                 } else {

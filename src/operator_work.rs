@@ -226,15 +226,21 @@ impl Session {
                     .map(|attempt| attempt.attempt_id.clone()),
             );
         }
-        // Only a live writer can establish that a dangling attempt is current.
-        // Do not copy arbitrary model-provided names into the metadata view.
+        // Show outstanding attempts only when a writer was observed around the
+        // snapshot. Do not copy arbitrary tool names out of the journal.
         let active_tools = state
             .dangling
             .iter()
             .filter(|attempt| active && Some(attempt.run_id.as_str()) == latest_run)
             .map(|attempt| {
                 let name = &attempt.name;
-                if name == QUESTION_TOOL || loaded_tools.iter().any(|allowed| allowed == name) {
+                if matches!(
+                    name.as_str(),
+                    QUESTION_TOOL
+                        | crate::skills::SKILL_ACTIVATE_TOOL
+                        | crate::skills::SKILL_READ_TOOL
+                ) || loaded_tools.iter().any(|allowed| allowed == name)
+                {
                     name.clone()
                 } else {
                     "other".into()

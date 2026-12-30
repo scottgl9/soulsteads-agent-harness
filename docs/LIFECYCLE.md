@@ -17,8 +17,9 @@ Each displayed session has an exact recorded project match.
 The report shows IDs, status, the last recorded lifecycle action, and an
 inspection command. It omits prompts, titles, paths, arguments, tool results,
 and credentials. The JSON form has `version: 1`, `limited`, and an array
-of `work` items. Each item lists `active_tools` for outstanding attempts
-in a confirmed live run. Unrecognized names appear as `other`.
+of `work` items. When a writer was observed around the snapshot,
+`active_tools` lists the open run’s outstanding attempts. Names outside the
+configured grants or known built-in labels appear as `other`.
 `last_prompt_tokens` is the latest recorded input count for that run's
 working model, or null when unknown. This sample cannot predict the
 next request. Older releases may omit both fields.
