@@ -6,28 +6,11 @@
 mod common;
 use common::*;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_soulsteads-harness");
-
-fn example_bin() -> PathBuf {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let debug = Path::new(BIN).parent().unwrap().to_path_buf();
-    let target = debug.parent().unwrap().to_path_buf();
-    let p = debug.join("examples").join("mcp_test_server");
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let st = Command::new(env!("CARGO"))
-        .args(["build", "--example", "mcp_test_server", "--target-dir"])
-        .arg(&target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("run cargo");
-    assert!(st.success());
-    p
-}
 
 fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -122,7 +105,7 @@ async fn kill_while_a_tool_is_in_flight_then_show_and_resume_refuse_replay() {
     let toml = format!(
         "{}\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"deny\"\ndefer_tools = false\n[mcp_servers.env]\nMCPT_DIR = \"{}\"\n[mcp_servers.tools]\nwrite_note = \"allow\"\nspawn_child = \"allow\"\n",
         s.toml(),
-        example_bin().display(),
+        mcp_example_bin().display(),
         notes.display()
     );
     let cfg = d.path().join("c.toml");

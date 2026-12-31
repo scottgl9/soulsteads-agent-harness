@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
 import time
 from urllib import error, request
 from urllib.parse import urlsplit

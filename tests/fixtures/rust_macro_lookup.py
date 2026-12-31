@@ -76,20 +76,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--case", choices=CASES)
     args = parser.parse_args()
     os.umask(0o077)
     binary, root = args.binary.resolve(strict=True), args.output.resolve()
     root.mkdir(mode=0o700)
-    cases = CASES
-    if args.baseline:
-        cases = {case: CASES[case] for case in ("literal", "function", "type", "value", "module")}
-        cases["macro"] = MACRO, "error", None, "unexpected read_batch argument", 1
-    if args.case:
-        cases = {args.case: cases[args.case]}
+    cases = {args.case: CASES[args.case]} if args.case else CASES
     results = {case: run_lookup(binary, root / case, case, spec,
-                                TOKEN_CONTEXT if case == "token-context" else SOURCE, args.baseline)
+                                TOKEN_CONTEXT if case == "token-context" else SOURCE)
                for case, spec in cases.items()}
     report = {"verified": True, "cases": results, "upstream_requests": 0,
               "loopback_requests": sum(case["provider_requests"] for case in results.values()),

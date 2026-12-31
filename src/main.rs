@@ -1,3 +1,4 @@
+mod agent_report;
 mod backend_shadow;
 #[rustfmt::skip]
 #[path = "../vendor/soulsteads-platform/local_decision.rs"]
@@ -13,6 +14,8 @@ mod session_catalog;
 #[cfg(target_os = "linux")]
 mod supervised_goal;
 mod worker_cli;
+mod workspace_edit_cli;
+use workspace_edit_cli::WorkspaceEditCmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -226,68 +229,6 @@ enum WorkspaceCheckpointCmd {
         checkpoint: String,
         #[arg(long, value_name = "PLAN_TOKEN")]
         apply_plan: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum WorkspaceEditCmd {
-    /// Inspect exact replacements and print a confirmation code.
-    Preview {
-        /// JSON edit request file, or - for stdin.
-        #[arg(long)]
-        edits: PathBuf,
-        /// Narrow the configured workspace to this directory.
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-    },
-    /// Apply the exact review. Any changed input requires another preview.
-    Apply {
-        #[arg(long)]
-        edits: PathBuf,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        confirm: String,
-    },
-    /// Review the inverse of a completed edit. Pass its confirmation to apply.
-    Revert {
-        /// Recovery ID from the edit result.
-        id: String,
-        /// The same effective workspace used for the edit.
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        /// Confirmation code from the revert preview.
-        #[arg(long)]
-        confirm: Option<String>,
-    },
-    /// List reviewed edit batches by recorded user turn.
-    History {
-        /// Session ID from chat, run or sessions.
-        session: String,
-        /// Select one exact run instead of the recent history.
-        #[arg(long)]
-        run: Option<String>,
-        /// The effective workspace used for the selected turns.
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-    },
-    /// Review an inverse from one turn. Pass its confirmation to apply.
-    Turn {
-        session: String,
-        run: String,
-        /// Original or revision recovery ID shown by workspace-edit history.
-        edit: String,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        confirm: Option<String>,
-    },
-    /// List recovery records or compare one against the workspace.
-    Recover {
-        id: Option<String>,
-        /// Print this reviewed path's original text as a JSON string.
-        #[arg(long, requires = "id")]
-        original: Option<String>,
     },
 }
 
@@ -598,12 +539,12 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
-    /// Serve ACP over stdio, or opt in to the WebSocket listener.
+    /// Serve ACP over stdio, or WebSocket and Streamable HTTP on /acp.
     Acp {
-        /// Bind an ACP WebSocket listener. Requires an explicit --home and --token-file.
+        /// Bind an ACP WebSocket and HTTP listener. Requires an explicit --home and --token-file.
         #[arg(long, requires = "token_file")]
         listen: Option<std::net::SocketAddr>,
-        /// Owner-only file containing the WebSocket bearer token.
+        /// Owner-only file containing the remote ACP bearer token.
         #[arg(long, requires = "listen")]
         token_file: Option<PathBuf>,
         /// PEM certificate chain. Required on non-loopback listeners.
@@ -616,7 +557,7 @@ enum Cmd {
     /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
     /// Requires the opt-in adapter described in docs/EDITORS.md.
     Neovim,
-    /// Serve an A2A agent or read a known task from a configured loopback peer.
+    /// Serve an A2A agent or read a known task from a configured peer.
     A2a {
         #[command(subcommand)]
         cmd: A2aCmd,
@@ -674,6 +615,17 @@ enum Cmd {
     },
     /// Summarize recorded model usage and tool outcomes across local sessions.
     Stats(operator_stats::Args),
+    /// Inspect configured peers and a session's delegation and local evidence.
+    Agents {
+        session: Option<String>,
+        /// Read this recorded handoff once from its original peer.
+        #[arg(long, requires = "session")]
+        refresh: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect current work in one local project.
     Work {
         /// Select an exact project within the configured workspace.
@@ -940,7 +892,7 @@ struct Selection {
 
 #[derive(Subcommand)]
 enum A2aCmd {
-    /// Start the A2A listener (loopback only) and serve until SIGINT/SIGTERM.
+    /// Start the A2A listener (TLS required off loopback) and serve until SIGINT/SIGTERM.
     /// Prints one JSON line `{"type":"a2a_listening",...}` on stdout when ready.
     Serve,
     /// Work on a fork during an approved A2A review, then continue the original
@@ -1318,10 +1270,7 @@ async fn main() -> ExitCode {
         cmd: WorkspaceEditCmd::Recover { id, original },
     } = &cli.cmd
     {
-        return edit_output(id.as_ref().map_or_else(
-            || soulsteads_harness::workspace_edit::list_recovery(&home),
-            |id| soulsteads_harness::workspace_edit::inspect(&home, id, original.as_deref()),
-        ));
+        return workspace_edit_cli::recover(&home, id.as_deref(), original.as_deref());
     }
     if let Cmd::Settings { cmd } = &cli.cmd {
         return match settings_storage::execute(&home, cmd).await {
@@ -1595,6 +1544,7 @@ async fn main() -> ExitCode {
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
             | Cmd::Stats(operator_stats::Args { json: false, .. })
+            | Cmd::Agents { json: false, .. }
             | Cmd::Work { json: false, .. }
             | Cmd::Watch { .. }
             | Cmd::GoalStatus { human: true, .. }
@@ -1683,6 +1633,7 @@ async fn main() -> ExitCode {
                 | Cmd::Chat { .. }
                 | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Stats(_)
+                | Cmd::Agents { refresh: None, .. }
                 | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
@@ -1702,6 +1653,7 @@ async fn main() -> ExitCode {
             Cmd::Run { .. }
                 | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Stats(_)
+                | Cmd::Agents { refresh: None, .. }
                 | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
@@ -1737,7 +1689,7 @@ async fn main() -> ExitCode {
             }
             Err(error) => fail(&error, true),
         },
-        Cmd::WorkspaceEdit { cmd } => execute_workspace_edit(&loaded, &home, cmd).await,
+        Cmd::WorkspaceEdit { cmd } => workspace_edit_cli::execute(&loaded, &home, cmd).await,
         Cmd::Settings { .. }
         | Cmd::Teammates { .. }
         | Cmd::Workflows { .. }
@@ -2163,7 +2115,7 @@ async fn main() -> ExitCode {
             let result = match (listen, token_file) {
                 (None, None) => soulsteads_harness::acp::serve_stdio(loaded, home).await,
                 (Some(bind), Some(token_file)) if cli.home.is_some() => {
-                    soulsteads_harness::acp::serve_websocket(
+                    soulsteads_harness::acp::serve_remote(
                         loaded,
                         home,
                         bind,
@@ -2333,7 +2285,7 @@ async fn main() -> ExitCode {
             println!(
                 "{}",
                 json!({"type": "a2a_listening", "addr": addr.to_string(),
-                       "card": format!("http://{addr}/.well-known/agent-card.json"),
+                       "card": server.card_url(),
                        "binding": "JSONRPC", "protocol_version": soulsteads_harness::a2a::PROTOCOL_VERSION})
             );
             let mut term =
@@ -2360,6 +2312,58 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&error, jsonl),
         },
+        Cmd::Agents {
+            session,
+            refresh,
+            workspace,
+            json,
+        } => {
+            let mut report = match agent_report::inspect(
+                &loaded,
+                &home,
+                workspace.as_deref(),
+                session.as_deref(),
+            ) {
+                Ok(report) => report,
+                Err(error) => return fail(&error, json),
+            };
+            if let Some(attempt) = refresh {
+                if let Err(error) = report
+                    .refresh(&loaded, &home, &attempt, &CancellationToken::new())
+                    .await
+                {
+                    return fail(&error, json);
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("serializable agent report")
+                );
+            } else {
+                println!(
+                    "Agent {} · session {}",
+                    terminal_safe(&report.agent, false),
+                    terminal_safe(report.session.as_deref().unwrap_or("none"), false)
+                );
+                for note in report.notes() {
+                    println!("! {note}");
+                }
+                if report.entries.is_empty() {
+                    println!("No peers or recorded work.");
+                }
+                for entry in report.entries {
+                    let (kind, name, status) = entry.summary();
+                    println!(
+                        "\n{kind} {} · {}\n{}",
+                        terminal_safe(name, false),
+                        terminal_safe(status, false),
+                        terminal_safe(&entry.detail(), true)
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Cmd::Work {
             workspace,
             limit,
@@ -3304,7 +3308,7 @@ async fn main() -> ExitCode {
                 "limits": {"max_turns": e.policy.limits.max_turns, "max_tool_calls": e.policy.limits.max_tool_calls, "deadline_secs": e.policy.limits.deadline_secs},
                 "approval": e.policy.approval.iter().map(|(k, v)| (k.clone(), v.as_str())).collect::<std::collections::BTreeMap<_, _>>(),
 
-                "protocols": {"acp": true, "acp_note": "ACP v1 agent over stdio via `acp` subcommand; see docs/PROTOCOLS.md", "mcp": {"client": true, "server": false, "servers_configured": e.grants.tools.iter().filter(|t| t.starts_with("mcp_server:")).collect::<Vec<_>>(), "matrix": soulsteads_harness::mcp::client_matrix()}, "a2a": {"server": "A2A server (declared subset): JSON-RPC binding, spec 1.0; `a2a serve`, off unless [a2a] enabled = true", "enabled": loaded.config.a2a.enabled, "client": loaded.config.grants_a2a_send(), "read_client": {"get": loaded.config.grants_a2a_get(), "wait": loaded.config.grants_a2a_wait()}, "push_notifications": false, "other_bindings": false}, "agent_skills": {"supported": true, "spec": "agentskills.io specification (see docs/PROTOCOLS.md)", "roots_configured": loaded.config.skills.roots.len(), "skills_found": e.skills.as_ref().map_or(0, |s| s.skills.len()), "skipped_packages": e.skills.as_ref().map_or(0, |s| s.diagnostics.len()), "script_execution": false, "allowed_tools_is_a_grant": false, "remote_install": false}},
+                "protocols": {"acp": true, "acp_note": "ACP v1 over stdio or WebSocket and Streamable HTTP via acp --listen; see docs/PROTOCOLS.md", "mcp": {"client": true, "server": false, "servers_configured": e.grants.tools.iter().filter(|t| t.starts_with("mcp_server:")).collect::<Vec<_>>(), "matrix": soulsteads_harness::mcp::client_matrix()}, "a2a": {"server": "A2A server (declared subset): JSON-RPC binding, spec 1.0; `a2a serve`, off unless [a2a] enabled = true", "enabled": loaded.config.a2a.enabled, "client": loaded.config.grants_a2a_send(), "read_client": {"get": loaded.config.grants_a2a_get(), "wait": loaded.config.grants_a2a_wait()}, "push_notifications": false, "other_bindings": false}, "agent_skills": {"supported": true, "spec": "agentskills.io specification (see docs/PROTOCOLS.md)", "roots_configured": loaded.config.skills.roots.len(), "skills_found": e.skills.as_ref().map_or(0, |s| s.skills.len()), "skipped_packages": e.skills.as_ref().map_or(0, |s| s.diagnostics.len()), "script_execution": false, "allowed_tools_is_a_grant": false, "remote_install": false}},
                 "followups": {
                     "jobs": e.jobs.is_some(),
                     "job_notification_injection": e.jobs.is_some(),
@@ -3365,119 +3369,6 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         },
     }
-}
-
-fn edit_output(result: std::io::Result<serde_json::Value>) -> ExitCode {
-    match result {
-        Ok(value) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value).expect("edit output serializes")
-            );
-            if value["status"] == "incomplete" {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(error) => {
-            eprintln!(
-                "Workspace edit: {}",
-                terminal_safe(&error.to_string(), false)
-            );
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn execute_workspace_edit(
-    loaded: &soulsteads_harness::config::Loaded,
-    home: &std::path::Path,
-    command: WorkspaceEditCmd,
-) -> ExitCode {
-    use soulsteads_harness::workspace_edit;
-    let result = async {
-        enum Source {
-            Edits(PathBuf),
-            Revert(String),
-            History { session: String, run: Option<String> },
-            Turn { session: String, run: String, edit: String },
-        }
-        let (source, workspace, confirm) = match command {
-            WorkspaceEditCmd::Preview { edits, workspace } => (Source::Edits(edits), workspace, None),
-            WorkspaceEditCmd::Apply { edits, workspace, confirm } => (Source::Edits(edits), workspace, Some(confirm)),
-            WorkspaceEditCmd::Revert { id, workspace, confirm } => (Source::Revert(id), workspace, confirm),
-            WorkspaceEditCmd::History { session, run, workspace } => (Source::History { session, run }, workspace, None),
-            WorkspaceEditCmd::Turn { session, run, edit, workspace, confirm } => (Source::Turn { session, run, edit }, workspace, confirm),
-            WorkspaceEditCmd::Recover { .. } => unreachable!("handled without the agent config"),
-        };
-        let policy = soulsteads_harness::policy::Policy::new(&loaded.config.grants, &loaded.config.limits);
-        policy.authorize_tool(workspace_edit::TOOL).map_err(std::io::Error::other)?;
-        if policy.approval_mode(workspace_edit::TOOL) == soulsteads_harness::policy::ApprovalMode::Deny
-            || matches!(loaded.config.hooks.before_tool.mutating, Some(soulsteads_harness::config::ApprovalFloor::Deny))
-        {
-            return Err(std::io::Error::other("edit_files is denied by operator policy"));
-        }
-        let allowed = loaded.config.grants.workspace.as_deref().ok_or_else(|| std::io::Error::other("edit_files requires grants.workspace"))?;
-        let workspace = soulsteads_harness::permitted_workspace(loaded, workspace.as_deref().unwrap_or(allowed))
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        soulsteads_harness::check_workspace_edit_authority(loaded, home, &workspace)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let store = SessionStore::new(home, &loaded.config.agent.id).with_single_link(true);
-        if let Source::History { session, run } = &source {
-            return workspace_edit::history::list(&store, session, &workspace, run.as_deref());
-        }
-        let _turn_lock = match (&source, &confirm) {
-            (Source::Turn { session, .. }, Some(_)) => {
-                Some(store.lock_existing_for_read(session).map_err(std::io::Error::other)?)
-            }
-            _ => None,
-        };
-        let cancel = CancellationToken::new();
-        let cap = loaded.config.limits.max_write_bytes;
-        let (review, next) = match &source {
-            Source::Edits(edits) => {
-                let request = if edits == std::path::Path::new("-") {
-                    workspace_edit::read_edits(std::io::stdin().lock())?
-                } else {
-                    workspace_edit::read_edits(std::fs::File::open(edits)?)?
-                };
-                (workspace_edit::preview(&workspace, request, cap, &cancel)?,
-                    "Use workspace-edit apply with the same profile, home, request and --confirm.")
-            }
-            Source::Revert(id) => (workspace_edit::preview_revert(home, &workspace, id, cap, &cancel)?,
-                "Repeat workspace-edit revert with the same profile, home, workspace and --confirm."),
-            Source::Turn { session, run, edit } => (
-                workspace_edit::history::preview(&store, session, run, edit, &workspace, cap, &cancel)?,
-                "Repeat workspace-edit turn with the same session, run, edit ID, profile, home, workspace and --confirm.",
-            ),
-            Source::History { .. } => unreachable!("handled as an offline listing"),
-        };
-        let selection = review.cli_confirmation(loaded, home)?;
-        if let Some(expected) = confirm {
-            if expected != selection.code { return Err(std::io::Error::other("The files, edit request, profile or recovery home changed. Preview again.")); }
-            let home = selection.home;
-            let stop = cancel.clone();
-            let mut worker = tokio::task::spawn_blocking(move || workspace_edit::apply(&home, review, &stop));
-            let report = tokio::select! {
-                report = &mut worker => report,
-                _ = tokio::signal::ctrl_c() => {
-                    cancel.cancel();
-                    worker.await
-                }
-            }.map_err(std::io::Error::other)??;
-            Ok(serde_json::to_value(report)?)
-        } else {
-            let mut output = serde_json::json!({"status": "review", "workspace": workspace, "confirmation": selection.code,
-                "agent": loaded.config.agent.id, "profile": selection.profile, "home": selection.home,
-                "files": review.changes(), "next": next});
-            if let Source::Turn { session, run, edit } = source {
-                output["turn"] = serde_json::json!({"session": session, "run": run, "reverts": edit});
-            }
-            Ok(output)
-        }
-    }.await;
-    edit_output(result)
 }
 
 fn resolve_child(
@@ -3744,6 +3635,7 @@ const CHAT_HELP: &str = r"Chat commands
   /storage              Review terminal preferences storage (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
+  /agents                      Inspect peers and session evidence (TUI, F10)
   /sessions [all] [archived]   Browse project conversations (TUI only)
   /history <text>        Find saved project conversations (TUI only)
   /rename <title>         Give the current conversation a title (TUI only)
@@ -4520,6 +4412,18 @@ async fn chat(
                         _ => {}
                     }
                 }
+                if command == "/agents" {
+                    ui.agents(
+                        &loaded,
+                        &home,
+                        sel.workspace.as_deref(),
+                        session.as_deref(),
+                        arguments,
+                        &wake,
+                    )
+                    .await;
+                    continue;
+                }
                 if command == "/storage" {
                     review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
                     continue;
@@ -4789,6 +4693,22 @@ async fn chat(
                 notice!("Finish with /config save or /config cancel first.");
                 continue;
             }
+            if command == "/agents" {
+                if let Some(ui) = &view {
+                    ui.agents(
+                        &loaded,
+                        &home,
+                        sel.workspace.as_deref(),
+                        session.as_deref(),
+                        arguments,
+                        &wake,
+                    )
+                    .await;
+                } else {
+                    notice!("Use agents [SESSION] or chat --tui to inspect agent evidence.");
+                }
+                continue;
+            }
             if command == "/storage" {
                 if let Some(ui) = &view {
                     review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
@@ -5004,14 +4924,14 @@ async fn chat(
             }
             if let Some(id) = retry {
                 if let Some(ui) = &view {
-                    ui.begin_turn("/retry");
+                    ui.begin_turn("/retry", session.as_deref());
                 }
                 notice!("[retry] checking the current Workboard goal");
                 let work = engine.retry_goal_review(id, tok.clone());
                 let result = input.during(work, &tok).await;
                 ctl.lock().unwrap().current = None;
                 if let Some(ui) = &view {
-                    ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
+                    ui.end_turn(&session_store, &result);
                 }
                 match result {
                     Ok(outcome) => {
@@ -5063,7 +4983,7 @@ async fn chat(
                     &home,
                     ui.clone(),
                 );
-                ui.begin_turn(task);
+                ui.begin_turn(task, session.as_deref());
             }
             let turn = async {
                 if let Some(name) = skill {
@@ -5076,7 +4996,7 @@ async fn chat(
             let r = input.during(turn, &tok).await;
             ctl.lock().unwrap().current = None;
             if let Some(ui) = &view {
-                ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
+                ui.end_turn(&session_store, &r);
             }
             match r {
                 Ok(o) if o.run_id.is_empty() => {

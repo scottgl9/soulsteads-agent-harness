@@ -16,6 +16,7 @@ and developer guides are separate from published-release qualification.
 | Compare backend profiles without dispatching a task | [Backend shadow evaluation](backend-shadow.md) |
 | Start an alternate conversation without rewinding files | [Fork a conversation](conversation-forks.md) |
 | Share reviewed chat between local installations | [Local handoffs](session-handoffs.md) |
+| Check a peer handoff against local run and file evidence | [Agent network](AGENT-NETWORK.md) |
 | Work on a fork while a peer reviews, then join the answers | [Parallel review](parallel-review.md) |
 | Recall exact recorded session evidence | [Bounded current-session evidence](SESSION_EVIDENCE.md) |
 | Observe an exact run from another program | [Read-only lifecycle consumers](LIFECYCLE.md) |

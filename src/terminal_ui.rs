@@ -30,6 +30,7 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+mod activity;
 mod clipboard;
 mod drafts;
 mod history;
@@ -38,11 +39,18 @@ mod review;
 mod sessions;
 mod transcript;
 
+mod agents;
+
 const INK: Color = Color::Rgb(221, 229, 238);
 const MUTED: Color = Color::Rgb(150, 167, 188);
 const TEAL: Color = Color::Rgb(108, 225, 196);
 const AMBER: Color = Color::Rgb(248, 201, 111);
 const EDGE: Color = Color::Rgb(100, 137, 187);
+const BLUE: Color = Color::Rgb(133, 196, 255);
+const VIOLET: Color = Color::Rgb(201, 165, 255);
+const GREEN: Color = Color::Rgb(132, 222, 151);
+const RED: Color = Color::Rgb(255, 134, 144);
+const HIGHLIGHT: Color = Color::Rgb(38, 56, 79);
 const MAX_TEXT: usize = 64 * 1024;
 // Keep the latest original answer per retained turn, independently of its render.
 const MAX_COPY_SOURCE: usize = 64 * 1024;
@@ -57,6 +65,16 @@ fn input_ready() -> io::Result<bool> {
     event::poll(std::time::Duration::from_micros(100))
 }
 
+// A short poll can expire before Crossterm checks its buffered keys if
+// this thread is descheduled. Recheck with a longer deadline before arming
+// a review or handing the keyboard back to the composer.
+fn review_input_ready() -> io::Result<bool> {
+    if input_ready()? {
+        return Ok(true);
+    }
+    event::poll(std::time::Duration::from_millis(5))
+}
+
 // Each review and subsequent submission require a fresh gesture. A large
 // paste must not overflow the bounded drain into a confirmation or submit.
 fn discard_review_typeahead() -> io::Result<()> {
@@ -68,7 +86,7 @@ fn discard_review_typeahead() -> io::Result<()> {
 
 fn drain_review_input() -> io::Result<bool> {
     for _ in 0..256 {
-        if !input_ready()? {
+        if !review_input_ready()? {
             return Ok(true);
         }
         if let KeyEvent::Key(key) = event::read()? {
@@ -116,6 +134,8 @@ struct State {
     dirty: bool,
     activity: Option<usize>,
     activity_expanded: bool,
+    focused_tool: Option<usize>,
+    tool_icons: bool,
     reveal_activity: bool,
     saved_summary: Option<String>,
     recall: Option<usize>,
@@ -152,6 +172,10 @@ struct Turn {
     delta: String,
     tools: Vec<Tool>,
     tool_total: usize,
+    usage: soulsteads_harness::usage::Totals,
+    usage_verified: bool,
+    usage_selected_session: Option<String>,
+    usage_identity: Option<(String, String)>,
     status: String,
     started: Option<std::time::Instant>,
     elapsed: Option<std::time::Duration>,
@@ -182,6 +206,7 @@ impl Tool {
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Command guide"),
     ("/find", "Search loaded prompts and replies"),
+    ("/tools", "Filter tool calls by name or status"),
     ("/history", "Search saved conversations in this project"),
     ("/config", "Set up a new local LLM profile"),
     (
@@ -189,6 +214,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Copy latest answer; /copy code copies its last code block",
     ),
     ("/status", "Session details"),
+    ("/agents", "Inspect peers and session evidence (F10)"),
     ("/attach", "Review PATH:START-END for the draft"),
     ("/session", "Session ID"),
     ("/sessions", "Browse this project, all or archived sessions"),
@@ -210,9 +236,52 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/ack", "Acknowledge an uncertain attempt"),
     ("/exit", "Leave chat"),
 ];
+
+fn render_commands(
+    frame: &mut ratatui::Frame<'_>,
+    suggestions: ratatui::layout::Rect,
+    commands: &[(&str, &str)],
+    choice: usize,
+) {
+    if suggestions.height > 0 && !commands.is_empty() {
+        let count = usize::from(suggestions.height);
+        let width = commands
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or_default();
+        let offset = choice
+            .saturating_sub(count / 2)
+            .min(commands.len().saturating_sub(count));
+        for (row, (name, description)) in commands.iter().skip(offset).take(count).enumerate() {
+            let active = offset + row == choice;
+            let mark = if active { "›" } else { " " };
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" {mark} {name:<width$} "),
+                    Style::default().fg(if active { TEAL } else { BLUE }),
+                ),
+                Span::styled(
+                    *description,
+                    Style::default().fg(if active { INK } else { MUTED }),
+                ),
+            ]);
+            let style = if active {
+                Style::default().bg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let mut rect = suggestions;
+            rect.y += row as u16;
+            rect.height = 1;
+            frame.render_widget(Paragraph::new(line).style(style), rect);
+        }
+    }
+}
+
 fn editor() -> TextArea<'static> {
     let mut e = TextArea::default();
-    e.set_block(block(" Compose ", EDGE));
+    e.set_placeholder_style(Style::default().fg(MUTED));
     e.set_cursor_line_style(Style::default());
     e.set_style(Style::default().fg(INK));
     e.set_placeholder_text("Message the agent…");
@@ -223,7 +292,10 @@ fn block(title: &str, color: Color) -> Block<'_> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color))
-        .title(title)
+        .title(Span::styled(
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ))
 }
 
 fn safe(s: &str, max: usize, multiline: bool) -> String {
@@ -263,6 +335,8 @@ impl View {
             dirty: true,
             activity: None,
             activity_expanded: false,
+            focused_tool: None,
+            tool_icons: std::env::var_os("SOULSTEADS_HARNESS_NO_EMOJI").is_none(),
             reveal_activity: false,
             saved_summary: None,
             recall: None,
@@ -515,6 +589,7 @@ impl View {
         s.draft_menu = None;
         s.draft_review_pending = false;
         s.activity = None;
+        s.focused_tool = None;
         s.activity_expanded = false;
         s.reveal_activity = false;
         s.transcript_panel = None;
@@ -536,7 +611,7 @@ impl View {
         s.push_notice(&text);
         s.dirty = true;
     }
-    pub(crate) fn begin_turn(&self, text: &str) {
+    pub(crate) fn begin_turn(&self, text: &str, selected_session: Option<&str>) {
         let mut s = self.0.lock().unwrap();
         if let Some(t) = s.current.take() {
             s.past.push_back(t);
@@ -547,22 +622,57 @@ impl View {
         s.notices.clear();
         s.scroll = 0;
         s.activity = None;
+        s.focused_tool = None;
         s.activity_expanded = false;
         s.current = Some(Turn {
             user: safe(text, 4096, true),
             recall_user: recall_text(text),
+            usage_selected_session: selected_session.map(str::to_owned),
             status: "Working".into(),
             started: Some(std::time::Instant::now()),
             ..Turn::default()
         });
         s.dirty = true;
     }
-    pub(crate) fn end_turn(&self, outcome: &str) {
+    pub(crate) fn end_turn(
+        &self,
+        store: &soulsteads_harness::journal::SessionStore,
+        outcome: &Result<soulsteads_harness::RunOutcome, soulsteads_harness::error::HarnessError>,
+    ) {
+        // Only trust the locally selected, admitted turn identity. An outcome
+        // cannot select another session or run for display readback.
+        let identity = {
+            let s = self.0.lock().unwrap();
+            s.current
+                .as_ref()
+                .and_then(|t| t.usage_identity.as_ref())
+                .filter(|(session, run)| {
+                    s.session.as_str() == session.as_str()
+                        && outcome.as_ref().is_ok_and(|o| {
+                            o.session_id.as_str() == session.as_str()
+                                && o.run_id.as_str() == run.as_str()
+                        })
+                })
+                .cloned()
+        };
+        let verified = identity
+            .as_ref()
+            .and_then(|(session, run)| history::History::finished_usage(store, session, run));
         let mut s = self.0.lock().unwrap();
+        let same_session = identity
+            .as_ref()
+            .is_some_and(|(session, _)| s.session.as_str() == session.as_str());
         if let Some(t) = s.current.as_mut() {
+            if let Some(usage) = verified.filter(|_| same_session && t.usage_identity == identity) {
+                t.usage = usage;
+                t.usage_verified = true;
+            }
             if let Some(start) = t.started.take() {
                 t.elapsed = Some(start.elapsed());
-                t.status = outcome.to_owned();
+                t.status = outcome
+                    .as_ref()
+                    .map_or("Failed", |o| o.status.as_str())
+                    .to_owned();
             }
         }
         s.dirty = true;
@@ -770,6 +880,14 @@ impl View {
             }
             match panel.input(&input) {
                 transcript::Action::Keep => return Ok(None),
+                transcript::Action::Jump(turn, tool) => {
+                    s.transcript_panel = None;
+                    s.activity = Some(turn);
+                    s.activity_expanded = true;
+                    s.focused_tool = Some(tool);
+                    s.reveal_activity = true;
+                    return Ok(None);
+                }
                 transcript::Action::Draft(text) => {
                     discard_review_typeahead()?;
                     s.transcript_panel = None;
@@ -797,9 +915,11 @@ impl View {
                 }
                 match k.code {
                     _ if interrupt(k) => interrupt_process(),
+                    KeyCode::F(1) => s.transcript_panel = Some(transcript::Panel::help()),
                     KeyCode::F(2) => s.toggle_activity(),
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
+                    KeyCode::F(5) => s.transcript_panel = Some(transcript::Panel::tools("")),
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::F(7) => return Ok(Some("/model".into())),
                     KeyCode::F(8) => return Ok(Some("/storage".into())),
@@ -810,6 +930,7 @@ impl View {
                         s.draft_menu = Some(DraftMenu::Actions);
                         s.draft_review_pending = true;
                     }
+                    KeyCode::F(10) if !during_work => return Ok(Some("/agents".into())),
                     KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.transcript_panel = Some(transcript::Panel::find(""));
                     }
@@ -831,6 +952,9 @@ impl View {
                         s.editor.insert_str(command);
                         s.editor.insert_str(" ");
                         s.command_choice = 0;
+                    }
+                    KeyCode::End if k.modifiers == KeyModifiers::CONTROL && s.scroll > 0 => {
+                        s.scroll = 0;
                     }
                     KeyCode::PageUp => s.scroll = s.scroll.saturating_add(s.scroll_step()),
                     KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(s.scroll_step()),
@@ -864,6 +988,15 @@ impl View {
                             "/copy" => {
                                 let note = s.copy_latest(&text);
                                 s.push_notice(&note);
+                                return Ok(None);
+                            }
+                            "/tools" => {
+                                let query = text
+                                    .trim_start()
+                                    .strip_prefix("/tools")
+                                    .unwrap_or("")
+                                    .trim();
+                                s.transcript_panel = Some(transcript::Panel::tools(query));
                                 return Ok(None);
                             }
                             "/find" => {
@@ -1092,6 +1225,7 @@ impl State {
 
     fn toggle_activity(&mut self) {
         if let Some(i) = self.selected_activity() {
+            self.focused_tool = None;
             self.activity = Some(i);
             self.activity_expanded = !self.activity_expanded;
             self.reveal_activity = true;
@@ -1120,6 +1254,7 @@ impl State {
             choices.into_iter().rev().find(|j| *j < i)
         }
         .unwrap_or(i);
+        self.focused_tool = None;
         self.activity = Some(next);
         if next != i {
             self.activity_expanded = false;
@@ -1179,7 +1314,7 @@ impl State {
         let selected = self.selected_activity();
         let expanded = self.expanded_activity();
         let commands = self.commands();
-        let suggestion = commands.get(self.command_choice.min(commands.len().saturating_sub(1)));
+        self.command_choice = self.command_choice.min(commands.len().saturating_sub(1));
         let Some(screen) = self.screen.as_mut() else {
             return Ok(());
         };
@@ -1220,7 +1355,11 @@ impl State {
                     2 + u16::from(show_profile) + u16::from(self.saved_summary.is_some()),
                 ),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(suggestion.is_some() && self.review.is_none())),
+                Constraint::Length(if self.review.is_none() {
+                    (commands.len() as u16).min((area.height / 5).clamp(1, 5))
+                } else {
+                    0
+                }),
                 Constraint::Length(composer_rows),
                 Constraint::Length(footer_rows),
             ])
@@ -1234,14 +1373,12 @@ impl State {
             let mut title = Vec::new();
             if !compact {
                 title.push(Span::styled(
-                    "  SOULSTEADS  /  HARNESS   ",
+                    "  ◆ SOULSTEADS  /  HARNESS   ",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 ));
             }
-            title.push(Span::styled(
-                format!("Model: {model}"),
-                Style::default().fg(INK),
-            ));
+            title.push(Span::styled("Model: ", Style::default().fg(MUTED)));
+            title.push(Span::styled(model, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
             let workspace = if compact && self.workspace.starts_with('/') {
                 self.workspace
                     .rsplit('/')
@@ -1323,6 +1460,8 @@ impl State {
                     frame,
                     body.union(suggestions).union(composer).union(footer),
                     self.past.iter().chain(self.current.iter()),
+                    self.tool_icons,
+                    self.display.show_elapsed,
                 );
                 return;
             }
@@ -1333,7 +1472,8 @@ impl State {
                 let [details, hint] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(hint_rows)])
                         .areas(available);
-                let p = Paragraph::new(a.detail.as_str())
+                let review_text = review::Review::text(a.title, &a.detail);
+                let p = Paragraph::new(review_text)
                     .wrap(Wrap { trim: false })
                     .style(Style::default().fg(INK));
                 let height = details.height.saturating_sub(2);
@@ -1377,7 +1517,10 @@ impl State {
             let mut lines = Vec::new();
             let mut activity_line = None;
             for (i, t) in self.past.iter().chain(self.current.iter()).enumerate() {
-                lines.push(styled("YOU  ", AMBER).right_aligned());
+                lines.push(Line::from(vec![
+                    Span::styled(format!("T{}  ", i + 1), Style::default().fg(MUTED)),
+                    Span::styled("YOU  ", Style::default().fg(VIOLET).add_modifier(Modifier::BOLD)),
+                ]).right_aligned());
                 lines.extend(
                     t.user
                         .lines()
@@ -1386,40 +1529,19 @@ impl State {
                 lines.push(Line::default());
                 if t.tool_total > 0 {
                     let is_expanded = expanded == Some(i);
-                    let chevron = if is_expanded { "▾" } else { "▸" };
                     let is_selected = selected == Some(i);
+                    let focus = self.focused_tool.filter(|_| is_expanded);
                     if is_selected {
-                        activity_line = Some(lines.len());
+                        activity_line = Some(lines.len() + focus.map_or(0, |index| index + 1));
                     }
-                    let title = format!(
-                        "  {chevron} Activity · {} tool call{}{}",
-                        t.tool_total,
-                        if t.tool_total == 1 { "" } else { "s" },
-                        if is_selected { " · F2" } else { "" },
-                    );
-                    lines.push(styled(title, if is_selected { TEAL } else { MUTED }));
+                    lines.push(t.summary(is_selected, is_expanded, self.tool_icons));
                     if is_expanded {
-                        lines.extend(t.tools.iter().map(|tool| {
-                            let time = if self.display.show_elapsed {
-                                duration_label(
-                                    tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
-                                )
-                            } else {
-                                String::new()
-                            };
-                            styled(
-                                format!("    ├─ {}  ·  {}{time}", tool.name, tool.status),
-                                MUTED,
-                            )
-                        }));
-                        if t.tool_total > t.tools.len() {
-                            lines.push(styled("    └─ More in the session journal", MUTED));
-                        }
+                        lines.extend(t.details(focus, self.tool_icons, self.display.show_elapsed));
                     }
                     lines.push(Line::default());
                 }
                 if !t.messages.is_empty() || !t.delta.is_empty() {
-                    lines.push(styled("  HARNESS", TEAL));
+                    lines.push(styled("  HARNESS", TEAL).style(Style::default().add_modifier(Modifier::BOLD)));
                     for text in t
                         .messages
                         .iter()
@@ -1433,20 +1555,24 @@ impl State {
                         }
                     }
                 }
-                let time = if self.display.show_elapsed {
-                    duration_label(t.elapsed.or_else(|| t.started.map(|a| a.elapsed())))
-                } else {
-                    String::new()
-                };
-                lines.push(styled(format!("  ── {}{time} ──", t.status), MUTED));
+                lines.push(t.status_line(self.display.show_elapsed));
                 lines.push(Line::default());
             }
             if lines.is_empty() {
                 lines.extend([
                     Line::default(),
-                    styled("  Your session starts here.", INK),
-                    styled("  Ask a question or type /help for commands.", MUTED),
+                    styled("  Your session starts here.", INK).style(Style::default().add_modifier(Modifier::BOLD)),
+                    styled("  Ask a question or type / for commands.", MUTED),
                 ]);
+                if body.height >= 9 && self.notices.is_empty() {
+                    lines.push(Line::default());
+                    for (key, label) in [("F5", "Inspect tool calls"), ("F6", "Resume a session"), ("F9", "Manage drafts")] {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {key}  "), Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+                            Span::styled(label, Style::default().fg(INK)),
+                        ]));
+                    }
+                }
             }
             for text in &self.notices {
                 lines.extend(text.lines().map(|l| styled(format!("  {l}"), AMBER)));
@@ -1479,40 +1605,50 @@ impl State {
             if let Some(row) = marker {
                 let start = max - self.scroll;
                 if row < start || row >= start.saturating_add(body.height) {
-                    self.scroll = max.saturating_sub(row.saturating_sub(2));
+                    self.scroll = max.saturating_sub(row.saturating_sub(body.height.saturating_sub(1).min(2)));
                 }
             }
             frame.render_widget(p.scroll((max - self.scroll, 0)), body);
-            if let Some((name, description)) = suggestion {
-                frame.render_widget(
-                    Paragraph::new(styled(
-                        format!("  {name}  ·  {description}  (↑/↓ choose, Tab complete)"),
-                        TEAL,
-                    )),
-                    suggestions,
-                );
-            }
-            frame.render_widget(&self.editor, composer);
-            let hints = if footer.width >= 98 {
-                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · F8 storage · F9 drafts · /help"
+            render_commands(frame, suggestions, &commands, self.command_choice);
+            let (label, accent) = if model_mismatch {
+                (" Compose · choose model ", AMBER)
+            } else if working {
+                (" Compose · queue ", BLUE)
+            } else if self.literal_draft {
+                (" Compose · literal ", VIOLET)
             } else {
-                "  Enter send · Ctrl-F find · F6 sessions · F7 models · F9 drafts · /help"
+                (" Compose ", TEAL)
             };
-            let footer_text = if working && compact {
+            self.editor.set_block(block(label, accent));
+            frame.render_widget(&self.editor, composer);
+            let hints = if footer.width >= 104 {
+                "  Enter send · Ctrl-F find · F2 activity · F5 tools · F6 sessions · F7 models · F8 storage · F9 drafts"
+            } else if footer.width >= 86 {
+                "  Enter send · Ctrl-F find · F2 activity · F5 tools · F6 sessions · F9 drafts · F1 help"
+            } else {
+                "  Enter send · Ctrl-F find · F5 tools · F6 sessions · F1 help"
+            };
+            let footer_text = if !commands.is_empty() {
+                if compact {
+                    "↑/↓ choose · Tab complete".into()
+                } else {
+                    format!("  ↑/↓ choose · Tab complete · {}/{} commands", self.command_choice + 1, commands.len())
+                }
+            } else if working && compact {
                 "Esc cancel · Enter queue".into()
             } else if working {
-                "  Esc cancel · Enter queue · F2 activity · PgUp/PgDn scroll".into()
+                "  Esc cancel · Enter queue · F2 activity · F5 tools · PgUp/PgDn scroll".into()
             } else if model_mismatch && compact && footer.height > 1 {
                 "Choose the saved model to send\nF6 sessions · F7 models".into()
             } else if model_mismatch {
                 "F7 choose saved model · F6 sessions".into()
-            } else if self.scroll > 0 && compact {
-                "Earlier · PgDn for latest".into()
+            } else if self.scroll > 0 {
+                "Earlier · Ctrl-End latest".into()
             } else if compact && footer.height > 1 {
                 "Enter send · Alt+Enter ↵\nF9 drafts · Ctrl-F find · /help".into()
             } else if compact {
                 "Enter send · Ctrl-F find".into()
-            } else if !self.session.is_empty() && footer.width >= 96 {
+            } else if !self.session.is_empty() && usize::from(footer.width) >= hints.len() + 11 {
                 format!(
                     "{hints} · {}",
                     self.session.chars().take(8).collect::<String>()
@@ -1521,7 +1657,7 @@ impl State {
                 hints.into()
             };
             frame.render_widget(
-                Paragraph::new(footer_text).style(Style::default().fg(MUTED)),
+                Paragraph::new(footer_text).style(Style::default().fg(if !commands.is_empty() { TEAL } else if model_mismatch { AMBER } else { MUTED })),
                 footer,
             );
         })?;
@@ -1534,7 +1670,7 @@ impl State {
                 // Drop any pending type-ahead on the transition to a review.
                 // Don't arm until the prior input queue is empty.
                 for _ in 0..64 {
-                    if !input_ready()? {
+                    if !review_input_ready()? {
                         a.ready = true;
                         break;
                     }
@@ -1568,12 +1704,35 @@ impl EventSink for View {
                 s.push_notice(&note);
             }
         }
+        let selected_session_matches = s.session == env.session_id;
         let Some(t) = s.current.as_mut() else {
             return;
         };
         match &env.event {
+            Event::RunStarted { .. }
+                if selected_session_matches
+                    && env.check_id.is_none()
+                    && soulsteads_harness::journal::valid_session_id(&env.session_id)
+                    && t.usage_identity.is_none()
+                    && t.usage_selected_session
+                        .as_ref()
+                        .is_none_or(|selected| selected == &env.session_id) =>
+            {
+                if let Some(run) = env.run_id.as_ref().filter(|run| !run.is_empty()) {
+                    t.usage_identity = Some((env.session_id.clone(), run.clone()));
+                }
+            }
             Event::ModelRequest { .. } => {
                 t.delta.clear();
+            }
+            Event::ModelResponse {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                if !t.usage_verified {
+                    t.usage.add(*prompt_tokens, *completion_tokens);
+                }
             }
             Event::AssistantDelta { text } if t.delta.len() < MAX_TEXT => {
                 t.delta
@@ -1690,6 +1849,141 @@ impl Turn {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn final_usage_matches_reopen_without_reading_another_session() {
+        use soulsteads_harness::journal::{Record, SessionIdentity, SessionStore};
+        use soulsteads_harness::{RunOutcome, RunStatus};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path(), "tester");
+        let session = "session-0001";
+        let run = "run-0001";
+        let identity = SessionIdentity {
+            provider: "synthetic".into(),
+            endpoint_sha256: "e".into(),
+            model: "fixture".into(),
+            system_sha256: "s".into(),
+            instructions: vec![],
+            workspace: None,
+            tools: vec![],
+        };
+        let write_fixture = |id: &str, worker: u64, checker: u64| {
+            let mut journal = store.create(id, &identity).unwrap();
+            journal
+                .append(&Record::RunStarted {
+                    run_id: run.into(),
+                    system_sha256: "s".into(),
+                })
+                .unwrap();
+            journal
+                .append(&Record::UserMessage {
+                    run_id: run.into(),
+                    content: "fixture".into(),
+                    a2a: None,
+                    images: vec![],
+                })
+                .unwrap();
+            for (ordinal, check_id, input, output) in
+                [(1, None, worker, 3), (2, Some("checker"), checker, 2)]
+            {
+                journal
+                    .append(&Record::ModelUsage {
+                        run_id: run.into(),
+                        ordinal,
+                        check_id: check_id.map(str::to_owned),
+                        prompt_tokens: Some(input),
+                        completion_tokens: Some(output),
+                        details: Default::default(),
+                        served_model: None,
+                    })
+                    .unwrap();
+            }
+            journal
+                .append(&Record::RunFinished {
+                    run_id: run.into(),
+                    status: "completed".into(),
+                    reason: None,
+                    provider_failure: None,
+                    context_limit: None,
+                })
+                .unwrap();
+        };
+        write_fixture(session, 12, 7);
+        // A real second private journal has the same run ID but distinctive
+        // totals. A mismatched outcome must never supply its usage.
+        write_fixture("session-0002", 99, 99);
+        let path = store.path(session).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let other_path = store.path("session-0002").unwrap();
+        let other_bytes = std::fs::read(&other_path).unwrap();
+
+        let view = View::new();
+        view.begin_turn("fixture", Some(session));
+        let emit = |event| {
+            view.emit(&Envelope {
+                seq: 1,
+                ts_ms: 0,
+                session_id: session.into(),
+                run_id: Some(run.into()),
+                check_id: None,
+                event,
+            })
+        };
+        emit(Event::SessionStarted {
+            agent_id: "tester".into(),
+            model: "fixture".into(),
+            resumed: false,
+            repaired_tail: false,
+        });
+        emit(Event::RunStarted {
+            system_sha256: "s".into(),
+        });
+        emit(Event::ModelResponse {
+            turn: 1,
+            content_bytes: 0,
+            tool_calls: 0,
+            finish_reason: None,
+            served_model: None,
+            prompt_tokens: Some(12),
+            completion_tokens: Some(3),
+        });
+        let outcome = |session_id: &str| {
+            Ok(RunOutcome {
+                session_id: session_id.into(),
+                run_id: run.into(),
+                status: RunStatus::Completed,
+                reason: None,
+                final_text: None,
+                turns: 1,
+                tool_calls: 0,
+                error: None,
+            })
+        };
+        view.end_turn(&store, &outcome("session-0002"));
+        {
+            let state = view.0.lock().unwrap();
+            let t = state.current.as_ref().unwrap();
+            assert!(!t.usage_verified);
+            assert_eq!((t.usage.prompt_tokens, t.usage.completion_tokens), (12, 3));
+        }
+        view.end_turn(&store, &outcome(session));
+        let reopened = history::History::load(&store, session).unwrap();
+        let saved = reopened.turns.back().unwrap();
+        let state = view.0.lock().unwrap();
+        let live = state.current.as_ref().unwrap();
+        assert!(live.usage_verified && saved.usage_verified);
+        assert_eq!(
+            (live.usage.prompt_tokens, live.usage.completion_tokens),
+            (19, 5)
+        );
+        assert_eq!(
+            (live.usage.prompt_tokens, live.usage.completion_tokens),
+            (saved.usage.prompt_tokens, saved.usage.completion_tokens)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(other_path).unwrap(), other_bytes);
+    }
 
     #[test]
     fn only_selected_turn_can_have_details_open() {

@@ -2,6 +2,7 @@ use super::{recall_text, safe, ModelIdentity, Tool, Turn, MAX_TOOLS, MAX_TURNS};
 use soulsteads_harness::{
     error::HarnessError,
     journal::{derive_runs, Record, SessionDisplaySnapshot, SessionStore},
+    usage::Totals,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -13,6 +14,18 @@ pub(super) struct History {
 }
 
 impl History {
+    /// Read the same bounded, private journal view used on reopen.
+    pub(super) fn finished_usage(store: &SessionStore, session: &str, run: &str) -> Option<Totals> {
+        if run.is_empty() {
+            return None;
+        }
+        let snapshot = store.display_snapshot(session).ok()?;
+        if snapshot.state.torn_tail.is_some() || snapshot.state.unterminated_tail {
+            return None;
+        }
+        finished_usage(&snapshot.records, run)
+    }
+
     pub fn load(store: &SessionStore, session: &str) -> Result<Self, HarnessError> {
         let SessionDisplaySnapshot {
             state,
@@ -89,6 +102,7 @@ impl History {
             let run = match rec {
                 Record::UserMessage { run_id, .. }
                 | Record::AssistantMessage { run_id, .. }
+                | Record::ModelUsage { run_id, .. }
                 | Record::RunStarted { run_id, .. }
                 | Record::RunFinished { run_id, .. }
                 | Record::ToolAttempt { run_id, .. }
@@ -118,10 +132,12 @@ impl History {
                 } if !text.trim().is_empty() => {
                     t.record_answer(text, false);
                 }
+                Record::ModelUsage { .. } => add_usage(&mut t.usage, rec),
                 Record::RunStarted { .. } => {
                     run_start.insert(run.as_str(), *ms);
                 }
                 Record::RunFinished { .. } => {
+                    t.usage_verified = state.torn_tail.is_none() && !state.unterminated_tail;
                     t.elapsed = run_start
                         .get(run.as_str())
                         .and_then(|start| elapsed(*start, *ms));
@@ -153,6 +169,32 @@ impl History {
     }
 }
 
+fn add_usage(totals: &mut Totals, record: &Record) {
+    if let Record::ModelUsage {
+        prompt_tokens,
+        completion_tokens,
+        ..
+    } = record
+    {
+        totals.add(*prompt_tokens, *completion_tokens);
+    }
+}
+
+fn finished_usage(records: &[(u128, Record)], run: &str) -> Option<Totals> {
+    let mut totals = Totals::default();
+    let mut finished = false;
+    for (_, record) in records {
+        match record {
+            Record::ModelUsage { run_id, .. } if run_id == run => {
+                add_usage(&mut totals, record);
+            }
+            Record::RunFinished { run_id, .. } if run_id == run => finished = true,
+            _ => {}
+        }
+    }
+    finished.then_some(totals)
+}
+
 fn status(value: &str, engine: &str) -> String {
     match value {
         "admitted" => "admitted at reopen".into(),
@@ -169,4 +211,55 @@ fn elapsed(start: u128, end: u128) -> Option<Duration> {
         return None;
     }
     u64::try_from(end - start).ok().map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_usage_counts_checker_and_only_selected_run() {
+        let usage = |run: &str, ordinal, check: Option<&str>, prompt, completion| {
+            (
+                0,
+                Record::ModelUsage {
+                    run_id: run.into(),
+                    ordinal,
+                    check_id: check.map(str::to_owned),
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    details: Default::default(),
+                    served_model: None,
+                },
+            )
+        };
+        let mut records = vec![
+            usage("other", 1, None, Some(99), Some(99)),
+            usage("selected", 1, None, Some(12), Some(3)),
+            usage("selected", 2, Some("checker"), Some(7), Some(2)),
+            usage("selected", 3, Some("checker"), None, Some(2)),
+        ];
+        assert!(finished_usage(&records, "selected").is_none());
+        records.push((
+            0,
+            Record::RunFinished {
+                run_id: "selected".into(),
+                status: "completed".into(),
+                reason: None,
+                provider_failure: None,
+                context_limit: None,
+            },
+        ));
+        let totals = finished_usage(&records, "selected").unwrap();
+        assert_eq!(
+            (
+                totals.requests,
+                totals.prompt_tokens,
+                totals.completion_tokens,
+                totals.unknown_requests,
+            ),
+            (3, 19, 7, 1)
+        );
+        assert!(finished_usage(&records, "other").is_none());
+    }
 }

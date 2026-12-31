@@ -12,12 +12,11 @@ import subprocess
 import sys
 from threading import Event, Thread
 
-from nh1_run_scoped_evidence import tool_call, tool_result
 from nh3_job_loss_recovery import (
     JOB_TOOLS, PROBE, WAIT, records, reap_adopted_fixture_children, wait_ready, watchdog,
     write_json,
 )
-from scripted_provider import MODEL, ScriptedRequestHandler, response
+from scripted_provider import MODEL, ScriptedRequestHandler, response, tool_call, tool_result
 
 FIRST = "Record the original routing evidence and the provisional ceiling of 29."
 FILLERS = tuple(f"Record continuity turn {i}." for i in range(1, 4))

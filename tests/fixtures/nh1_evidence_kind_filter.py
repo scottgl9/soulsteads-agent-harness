@@ -1,16 +1,13 @@
 """Qualify evidence-kind filtering through installed CLI and model tools."""
 
-import argparse
 from hashlib import sha256
-from http.server import HTTPServer
 import json
 import os
-from pathlib import Path
 import subprocess
-from threading import Thread
 
-from nh1_run_scoped_evidence import WAIT, tool_call, tool_result
-from scripted_provider import MODEL, ScriptedRequestHandler, response
+from scripted_provider import (
+    MODEL, ScriptedRequestHandler, WAIT, response, run_fixture, tool_call, tool_result,
+)
 
 OLDER = "needle older user correction"
 SELECTED = "needle selected user correction"
@@ -195,28 +192,5 @@ max_tool_calls = 2
             "binary_sha256": sha256(binary.read_bytes()).hexdigest()}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    os.umask(0o077)
-    root = args.output.resolve()
-    root.mkdir(mode=0o700)
-    with HTTPServer(("127.0.0.1", 0), Peer) as peer:
-        peer.requests, peer.errors = [], []
-        thread = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
-        thread.start()
-        try:
-            result = qualify(args.binary.resolve(strict=True), root, peer)
-            (root / "RESULT.json").write_text(json.dumps(result, indent=2) + "\n")
-            print(json.dumps(result))
-        finally:
-            peer.shutdown()
-            thread.join(timeout=WAIT)
-            assert not thread.is_alive()
-            (root / "requests.json").write_text(json.dumps(peer.requests, indent=2) + "\n")
-
-
 if __name__ == "__main__":
-    main()
+    run_fixture(__doc__, Peer, qualify)

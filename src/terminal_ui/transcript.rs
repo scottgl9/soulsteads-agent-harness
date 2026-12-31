@@ -16,6 +16,7 @@ pub(super) enum Action {
     Close,
     ResumeInput,
     Draft(String),
+    Jump(usize, usize),
 }
 
 pub(super) enum Panel {
@@ -24,6 +25,7 @@ pub(super) enum Panel {
         page: u16,
     },
     Find(Finder),
+    Tools(super::activity::Browser),
     Excerpt {
         review: soulsteads_harness::excerpt::Review,
         scroll: u16,
@@ -46,6 +48,10 @@ impl Panel {
         Self::Help { scroll: 0, page: 1 }
     }
 
+    pub(super) fn tools(query: &str) -> Self {
+        Self::Tools(super::activity::Browser::new(query))
+    }
+
     pub(super) fn find(query: &str) -> Self {
         Self::Find(Finder {
             query: safe(query, MAX_QUERY, false),
@@ -57,13 +63,16 @@ impl Panel {
     pub(super) fn input(&mut self, input: &Event) -> Action {
         let key = match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
-            Event::Paste(_) if matches!(self, Self::Excerpt { .. }) => return Action::Keep,
             Event::Paste(text) => {
-                if let Self::Find(finder) = self {
-                    finder.append(text.lines().next().unwrap_or_default());
-                    return Action::Keep;
+                return match self {
+                    Self::Excerpt { .. } => Action::Keep,
+                    Self::Tools(browser) => browser.input(input),
+                    Self::Find(finder) => {
+                        finder.append(text.lines().next().unwrap_or_default());
+                        Action::Keep
+                    }
+                    Self::Help { .. } => Action::ResumeInput,
                 }
-                return Action::ResumeInput;
             }
             _ => return Action::Keep,
         };
@@ -89,12 +98,14 @@ impl Panel {
                 _ => {}
             },
             Self::Help { scroll, page } => match key.code {
+                KeyCode::F(1) => return Action::Close,
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(*page),
                 KeyCode::PageDown => *scroll = scroll.saturating_add(*page),
                 _ => return Action::ResumeInput,
             },
+            Self::Tools(browser) => return browser.input(input),
             Self::Find(finder) => match key.code {
                 KeyCode::Up if finder.count != 0 => {
                     finder.selected = finder.selected.checked_sub(1).unwrap_or(finder.count - 1);
@@ -126,10 +137,20 @@ impl Panel {
         frame: &mut Frame<'_>,
         area: Rect,
         turns: impl Iterator<Item = &'a Turn>,
+        icons: bool,
+        elapsed: bool,
     ) {
         let (title, hint) = match self {
             Self::Help { .. } => (" Chat help ", "↑/↓ or PgUp/PgDn · Esc"),
             Self::Excerpt { .. } => (" Review excerpt ", ""),
+            Self::Tools(_) => (
+                " Tool activity ",
+                if area.width >= 72 {
+                    "Type to filter · Tab issues · ↑/↓ select · Enter jump · Esc close"
+                } else {
+                    "Tab issues · Enter ↵ · Esc"
+                },
+            ),
             Self::Find(_) => (" Find in transcript ", "↑/↓ results · Esc close"),
         };
         let outline = block(title, EDGE);
@@ -160,7 +181,9 @@ impl Panel {
                         MUTED,
                     ),
                     styled("F2 activity · F3/F4 choose turn", MUTED),
+                    styled("F5  Filter tool calls · Tab for issues", MUTED),
                     styled("F6 sessions · F7 models · F8 storage", MUTED),
+                    styled("Ctrl-End  Return to latest message", MUTED),
                     styled("Esc  Cancel active work", MUTED),
                 ])
                 .collect::<Vec<_>>();
@@ -197,9 +220,27 @@ impl Panel {
                 };
                 frame.render_widget(Paragraph::new(styled(hint, TEAL)), footer);
             }
+            Self::Tools(browser) => browser.render(frame, body, turns, icons, elapsed),
             Self::Find(finder) => finder.render(frame, body, turns),
         }
     }
+}
+
+/// Keep the editing end visible even for double-width characters.
+pub(super) fn query_tail(query: &str, width: usize) -> String {
+    if Span::raw(query).width() <= width {
+        return query.to_owned();
+    }
+    let mut used = 1;
+    let mut start = query.len();
+    for (i, c) in query.char_indices().rev() {
+        used += Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width();
+        if used > width {
+            break;
+        }
+        start = i;
+    }
+    format!("…{}", &query[start..])
 }
 
 pub(super) struct Finder {
@@ -228,21 +269,8 @@ impl Finder {
         self.count = results.len();
         self.selected = self.selected.min(self.count.saturating_sub(1));
 
-        let query_chars = usize::from(area.width.saturating_sub(8)) / 2;
-        let display_from = self
-            .query
-            .char_indices()
-            .rev()
-            .nth(query_chars.saturating_sub(1))
-            .map_or(0, |(at, _)| at);
-        let mut lines = vec![styled(
-            format!(
-                "Find: {}{}",
-                if display_from > 0 { "…" } else { "" },
-                &self.query[display_from..]
-            ),
-            TEAL,
-        )];
+        let tail = query_tail(&self.query, usize::from(area.width.saturating_sub(6)));
+        let mut lines = vec![styled(format!("Find: {tail}"), TEAL)];
         match results.iter().rev().nth(self.selected) {
             Some(hit) => {
                 lines.push(styled(

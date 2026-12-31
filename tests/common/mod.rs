@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use soulsteads_harness::config::Config;
 use soulsteads_harness::events::VecSink;
 use soulsteads_harness::instructions::sha256_hex;
-use soulsteads_harness::{build_engine, Engine};
-use std::path::Path;
+use soulsteads_harness::{build_engine, Engine, RunRequest};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -35,6 +35,25 @@ pub fn rec(kind: &str, fields: Value) -> Value {
         v[k] = x.clone();
     }
     v
+}
+
+pub fn request(sid: Option<&str>, task: &str) -> RunRequest {
+    RunRequest {
+        task: task.into(),
+        session_id: sid.map(str::to_string),
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    }
+}
+
+pub fn history_steps() -> Vec<Step> {
+    vec![
+        ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
+        ok(text_body("Earlier task done with evidence.")),
+        ok(calls_body(&[("b", "read_file", r#"{"path":"new.txt"}"#)])),
+        ok(text_body("Recent task still has pending operator review.")),
+    ]
 }
 
 pub fn ok(body: String) -> Step {
@@ -393,33 +412,47 @@ pub fn live_group_members(group: i32) -> usize {
         .count()
 }
 
-/// Build the official rmcp test fixture in its own target directory. A
-/// nested Cargo build can select a different feature graph from a full test
-/// run, so it must not replace artifacts the parent rustdoc still needs.
-pub fn mcp_example_bin() -> std::path::PathBuf {
-    static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Build the stdio peer once per test binary, even when tests run in parallel.
+pub fn mcp_example_bin() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT
-        .get_or_init(|| {
-            let bin = Path::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
-            let dir = bin.parent().unwrap();
-            let target = dir.parent().unwrap().join("acp-test-mcp-fixture");
-            let profile = dir.file_name().unwrap();
-            let mut cargo = std::process::Command::new(env!("CARGO"));
-            cargo
-                .args([
-                    "build",
-                    "--locked",
-                    "--example",
-                    "mcp_test_server",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .current_dir(env!("CARGO_MANIFEST_DIR"));
-            if profile == "release" {
-                cargo.arg("--release");
-            }
-            assert!(cargo.status().unwrap().success());
-            target.join(profile).join("examples/mcp_test_server")
-        })
+        .get_or_init(|| build_mcp_example("mcp_test_server"))
         .clone()
+}
+
+/// Use an isolated target because a nested build can select a different
+/// feature graph and replace artifacts needed by the parent rustdoc run.
+pub fn build_mcp_example(name: &str) -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+    let dir = bin.parent().unwrap();
+    let target = dir.parent().unwrap().join("acp-test-mcp-fixture");
+    let profile = dir.file_name().unwrap();
+    let mut cargo = std::process::Command::new(env!("CARGO"));
+    cargo
+        .args(["build", "--locked", "--example", name, "--target-dir"])
+        .arg(&target)
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    if profile == "release" {
+        cargo.arg("--release");
+    }
+    assert!(cargo.status().unwrap().success(), "building example {name}");
+    target.join(profile).join("examples").join(name)
+}
+
+pub fn agent_report(dir: &std::path::Path, session: &str) -> serde_json::Value {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .current_dir(dir)
+        .args([
+            "--config",
+            "tester.toml",
+            "--home",
+            "home",
+            "agents",
+            session,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
 }

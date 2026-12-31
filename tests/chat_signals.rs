@@ -12,23 +12,6 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mcp_example_bin() -> std::path::PathBuf {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_soulsteads-harness"));
-    let debug = bin.parent().unwrap().to_path_buf();
-    let target = debug.parent().unwrap().to_path_buf();
-    ONCE.call_once(|| {
-        let st = Command::new(env!("CARGO"))
-            .args(["build", "--example", "mcp_test_server", "--target-dir"])
-            .arg(&target)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .unwrap();
-        assert!(st.success());
-    });
-    debug.join("examples/mcp_test_server")
-}
-
 fn spawn(cfg: &std::path::Path, home: &std::path::Path, input: &[u8]) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
         .arg("--config")

@@ -5,18 +5,8 @@ use common::*;
 use serde_json::{json, Value};
 use soulsteads_harness::journal::SessionStore;
 use soulsteads_harness::usage::SessionUsage;
-use soulsteads_harness::{RunRequest, RunStatus};
+use soulsteads_harness::RunStatus;
 use tokio_util::sync::CancellationToken;
-
-fn request(sid: Option<&str>, task: &str) -> RunRequest {
-    RunRequest {
-        task: task.into(),
-        session_id: sid.map(str::to_string),
-        ack_interrupted: vec![],
-        allow_instruction_change: false,
-        allow_grants_change: false,
-    }
-}
 
 fn set_usage(body: String, p: Option<u64>, c: Option<u64>) -> String {
     let mut v: Value = serde_json::from_str(&body).unwrap();

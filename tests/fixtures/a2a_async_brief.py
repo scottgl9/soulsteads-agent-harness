@@ -16,7 +16,7 @@ from independent_a2a import (
     BRIEF, REVIEW, SOURCE, TASK, TOKEN, TOOL, WAIT, Model, config, load_lines,
     model, start_receiver, wait_for, write_json,
 )
-from nh1_run_scoped_evidence import tool_call
+from scripted_provider import tool_call
 
 CASES = {
     "immediate": {"return_immediately": True},

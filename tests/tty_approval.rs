@@ -664,6 +664,130 @@ async fn modern_chat_uses_real_terminal_and_expands_activity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_tool_browser_filters_and_jumps_without_sending_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(calls_body(&[
+            ("missing", "read_file", r#"{"path":"private-argument.txt"}"#),
+            ("list", "list_dir", r#"{"path":"."}"#),
+        ])),
+        ok(text_body("Finished looking.")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    std::fs::write(setup.workspace().join("private-output.txt"), "hidden").unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_configured(
+        &pty,
+        Some(&setup.config_path()),
+        &setup.home(),
+        true,
+        true,
+        true,
+        &[],
+        |command| {
+            command
+                .env_remove("NO_COLOR")
+                .env_remove("SOULSTEADS_HARNESS_NO_EMOJI");
+        },
+    );
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Check the files\r");
+    assert!(pty.wait_for_rendered("Finished looking.", 10));
+    assert!(pty.wait_for_rendered("1 to review", 5));
+    assert!(pty.wait_for_rendered("tokens (partial)", 5));
+    assert!(pty.wait_for("38;2;", 5));
+    pty.type_bytes(b"Keep my draft\x1bOP"); // F1
+    assert!(pty.wait_for_rendered("Chat help", 5));
+    // Wait for the help footer so the old composer has finished clearing.
+    assert!(pty.wait_for_rendered("PgUp/PgDn · Esc", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Keep my draft", 5));
+    pty.type_bytes(b"\x1b[15~"); // F5
+    assert!(pty.wait_for_rendered("All 1/2", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    assert!(pty.wait_for("📄", 5));
+    pty.type_bytes(b"\t");
+    assert!(pty.wait_for_rendered("Issues 1/1", 5));
+    assert!(pty.wait_for_rendered("read_file", 5));
+    pty.type_bytes(b"ERROR\r");
+    assert!(pty.wait_for_rendered("Keep my draft", 5));
+    assert!(pty.wait_for_rendered("read_file", 5));
+    assert!(pty.wait_for_rendered("error", 5));
+    pty.type_bytes(b"\x01\x0b/t");
+    assert!(pty.wait_for_rendered("/timeline", 5));
+    assert!(pty.wait_for_rendered("/tools", 5));
+    pty.type_bytes(b"\tLiSt\r");
+    assert!(pty.wait_for_rendered("All 1/1", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    assert!(pty.wait_for_rendered("Enter jump", 5));
+    assert!(
+        !pty.rendered_text().contains("read_file"),
+        "{}",
+        pty.rendered_text()
+    );
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    let wire = String::from_utf8_lossy(&pty.text()).into_owned();
+    assert!(!wire.contains("private-argument") && !wire.contains("private-output"));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_reopening_preserves_turn_usage_with_a_completion_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = "The fixture answer is ready.";
+    let decision = r#"{"decision":"complete","reason":"answered","evidence":[{"ref":"final_message","claim":"contains the requested answer"}]}"#;
+    let mut checker_reply: serde_json::Value = serde_json::from_str(&text_body(decision)).unwrap();
+    checker_reply["usage"] = serde_json::json!({"prompt_tokens":30,"completion_tokens":7});
+    let server = start(vec![ok(text_body(answer)), ok(checker_reply.to_string())]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    setup.extra_toml = "[hooks.before_stop]\nenabled = true\nprompt = \"Check the answer.\"\n";
+    let config = setup.config_path();
+    let home = setup.home();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &config, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Give the fixture answer.\r");
+    assert!(pty.wait_for_rendered(answer, 5));
+    assert!(pty.wait_for_rendered("completed", 5));
+    assert!(pty.wait_for_rendered("31 in / 8 out", 5));
+    pty.type_bytes(b"/exit\r");
+    let (exit, stderr) = finish(child, 5);
+    assert_eq!(exit, Some(0), "{stderr}");
+
+    let mut journals = std::fs::read_dir(home.join("agents/tester/sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
+    let journal = journals.next().unwrap();
+    assert!(journals.next().is_none());
+    let session = journal.file_stem().unwrap().to_str().unwrap();
+    let saved = std::fs::read_to_string(&journal).unwrap();
+    assert!(saved.lines().any(|line| {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        record["kind"] == "model_usage"
+            && record["check_id"].is_string()
+            && record["prompt_tokens"] == 30
+            && record["completion_tokens"] == 7
+    }));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &config, &home, true, true, true, Some(session));
+    assert!(pty.wait_for_rendered(answer, 5));
+    assert!(pty.wait_for_rendered("31 in / 8 out", 5));
+    pty.type_bytes(b"/exit\r");
+    let (exit, stderr) = finish(child, 5);
+    assert_eq!(exit, Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), saved);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![
@@ -804,7 +928,7 @@ async fn tui_retry_has_its_own_timeline_entry() {
     let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
     assert!(pty.wait_for("Your session starts here.", 10));
     pty.type_bytes(b"Initial prompt\r");
-    assert!(pty.wait_for("completed ·", 10));
+    assert!(pty.wait_for_rendered("completed ·", 10));
     pty.type_bytes(b"/retry\r");
     assert!(pty.wait_for("requires a receipt-backed Workboard", 10));
     assert!(pty.wait_for("Failed", 3));
@@ -908,6 +1032,12 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     assert!(!String::from_utf8_lossy(&pty.text()).contains("read_file"));
     pty.type_bytes(b"\x1bOR\x1bOQ"); // F3 (older), then F2.
     assert!(pty.wait_for("read_file", 3));
+    pty.type_bytes(b"/tools LIST\r");
+    assert!(pty.wait_for_rendered("All 1/1", 5));
+    assert!(pty.wait_for_rendered("list_dir", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    assert!(pty.wait_for_rendered("tokens (partial)", 5));
     pty.type_bytes(b"/copy\r");
     let encoded = soulsteads_harness::image::base64_encode(b"Second saved response.");
     assert!(pty.wait_for(&format!("\x1b]52;c;{encoded}\x1b\\"), 3));
@@ -1011,6 +1141,11 @@ async fn reopen_preserves_interrupted_attempt_and_reports_unknown_effect() {
     let pty = open_pty();
     let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
     assert!(pty.wait_for("tool effect unknown", 10));
+    pty.type_bytes(b"\x1b[15~\t");
+    assert!(pty.wait_for_rendered("Issues 1/1", 5));
+    assert!(pty.wait_for_rendered("! effect unknown", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"\x1bOQ");
     assert!(pty.wait_for("read_file", 3));
     pty.type_bytes(b"/exit\r");
@@ -1139,15 +1274,23 @@ async fn tui_model_continuation_requires_a_visible_review_and_an_explicit_next_p
     let pty = open_pty();
     let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
     assert!(pty.wait_for_rendered("Copper answer", 10));
-    pty.type_bytes(b"/continue alt.toml\ryqueued\r");
-    assert!(
-        pty.wait_for_rendered("y creates child", 5),
-        "{}",
-        pty.rendered_text()
-    );
-    assert!(pty
-        .rendered_text()
-        .contains("2 messages including 0 tool results"));
+    for attempt in 0..3 {
+        pty.type_bytes(b"/continue alt.toml\ryqueued\r");
+        assert!(
+            pty.wait_for_rendered("y creates child", 5),
+            "{}",
+            pty.rendered_text()
+        );
+        assert!(pty
+            .rendered_text()
+            .contains("2 messages including 0 tool results"));
+        if attempt < 2 {
+            pty.type_bytes(b"\x1b");
+            assert!(pty.wait_for_rendered("Copper answer", 5));
+            assert!(pty.wait_for_rendered("Enter send", 5));
+            assert_eq!(setup.engine().0.store.list().unwrap().len(), 1);
+        }
+    }
     pty.resize(42, 14);
     assert!(pty.wait_for_rendered("Enlarge", 5));
     pty.type_bytes(b"y");
@@ -1338,6 +1481,10 @@ async fn tui_resizing_guards_hidden_input_and_keeps_editing_and_scrolling_availa
     assert!(pty.wait_for_rendered("Earlier", 5));
     assert!(pty.wait_for_rendered("report start", 5));
     pty.type_bytes(b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~");
+    assert!(pty.wait_for_rendered("report end", 5));
+    pty.type_bytes(b"\x1b[5~\x1b[5~");
+    assert!(pty.wait_for_rendered("Earlier", 5));
+    pty.type_bytes(b"\x1b[1;5F"); // Ctrl-End
     assert!(pty.wait_for_rendered("report end", 5));
     pty.type_bytes(b"/exit\r");
     let (exit, stderr) = finish(child, 10);
@@ -2219,7 +2366,7 @@ async fn tui_reviews_every_fragment_of_a_file_before_writing_it_once() {
     ])
     .await;
     let mut s = Setup::new(temp.path(), &srv.url);
-    s.tools = &["edit_files"];
+    s.tools = &["edit_files", "read_file"];
     let a = s.workspace().join("a.txt");
     let original = "before767\nλ old\tend after934";
     std::fs::write(&a, original).unwrap();
@@ -2250,6 +2397,23 @@ async fn tui_reviews_every_fragment_of_a_file_before_writing_it_once() {
         "before767\nλ new\nrow\tdone after934"
     );
     assert_eq!(std::fs::read_dir(s.workspace()).unwrap().count(), 2);
+    pty.type_bytes(b"/agents\r");
+    assert!(
+        pty.wait_for_rendered("Enter related", 5),
+        "{}",
+        pty.rendered_text()
+    );
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("File a.txt", 5));
+    assert!(pty.rendered_text().contains("matches_edit"));
+    assert!(!pty.rendered_text().contains("before767"));
+    pty.resize(52, 16);
+    assert!(pty.wait_for_rendered("Local comparison", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("tool results", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
 }
@@ -2710,4 +2874,30 @@ async fn tui_searches_saved_project_replies_locally_and_reopens_the_match() {
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("Project Alpha"));
     assert!(!requests[2].contains("Project Beta") && !requests[2].contains("/history"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_can_draft_a_handoff_without_dispatch_or_replacing_the_composer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &["a2a_send"];
+    setup.extra_toml =
+        "[a2a_peers.reviewer]\naddress='127.0.0.1:1'\ntoken_env='UNSET_REVIEW_TOKEN'\n";
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/agents\r");
+    assert!(pty.wait_for_rendered("d draft task", 5));
+    pty.type_bytes(b"d\r");
+    assert!(pty.wait_for_rendered("Use a2a_send with peer reviewer", 5));
+    pty.type_bytes(b"\x1b[21~");
+    assert!(pty.wait_for_rendered("Agent network", 5));
+    pty.type_bytes(b"d");
+    assert!(pty.wait_for_rendered("Save or clear your draft first", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Use a2a_send with peer reviewer", 5));
+    pty.type_bytes(b"\x15/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    assert!(server.requests.lock().unwrap().is_empty());
 }

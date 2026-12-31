@@ -21,6 +21,6 @@ Use the [example](../examples/backend-shadow.json) as the input contract. The ca
 
 ## Compare local model advice
 
-Optionally pass `--vela-port PORT` for an operator-approved Vela loopback listener. With multiple eligible profiles and no override or pin, Harness sends only anonymous categorical and numeric features. No profile IDs or revisions are sent. Platform verifies the local deployment and its response. Unavailable services, malformed responses and uncertain decisions produce no recommendation. Compare the result with the offline baseline. The command never retries via a cloud service.
+Optionally pass `--vela-port PORT` for an operator-approved Vela loopback listener. With multiple eligible profiles and no override or pin, Harness sends only anonymous categorical and numeric features. No profile IDs or revisions are sent. Platform checks the listener’s reported deployment readiness and compatibility and validates its response; this is not independent attestation of the model artifact. Unavailable services, malformed responses and uncertain decisions produce no recommendation. Compare the result with the offline baseline. The command never retries via a cloud service.
 
 Invalid input exits unsuccessfully. A valid record with a null recommendation is a completed observation. Keep the decision alongside the actual assignment and its result. Recheck permissions and profile revision at dispatch before using any advice.

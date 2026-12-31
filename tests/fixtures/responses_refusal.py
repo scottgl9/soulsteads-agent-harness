@@ -256,7 +256,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     binary, root = args.binary.resolve(strict=True), args.output.resolve()
@@ -264,8 +263,6 @@ def main():
     cases = {}
     for transport in ("json", "sse"):
         specs = COMMON if transport == "json" else SSE
-        if args.baseline and transport == "json":
-            specs = {"standalone": "unsupported_response"}
         for case, expected in specs.items():
             label = f"{transport}-{case}"
             cases[label] = exercise(binary, root / label, transport == "sse", case, expected)

@@ -66,13 +66,9 @@ Home and session files.
    with read-only permissions. Check public download hashes before
    updating installer pins.
 
-Release-related pull requests qualify Linux ARM64 and Intel macOS in this
-workflow. The existing Linux amd64 and Apple Silicon workflows qualify those
-platforms on the PR. The main dispatch runs the complete four-target matrix.
-Linux amd64 can reuse the existing compatible cache for the pinned compiler
-and target. Intel macOS and Linux ARM64 use new target keys. Apple Silicon
-release qualification has its own key because the existing smoke key is tied
-to its specific job and lockfile.
+Pull requests run the [Linux preflight](../.github/workflows/preflight.yml)
+and [container checks](../.github/workflows/container.yml). Use the manual
+native release run above for all four release targets.
 
 The v0.1.0 prerelease remains source-only. This workflow builds no packages
 for a published event and performs no automatic release attachment.

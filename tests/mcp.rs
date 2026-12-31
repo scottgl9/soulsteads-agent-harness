@@ -31,35 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 const BIN: &str = env!("CARGO_BIN_EXE_soulsteads-harness");
 
-/// The official-`rmcp`-server test peer (`examples/mcp_test_server.rs`).
-/// `cargo test` only type-checks examples, so build the executable once into the
-/// same (external) target directory the test binary came from.
-fn example_bin() -> PathBuf {
-    example_named("mcp_test_server")
-}
-
-fn example_named(name: &str) -> PathBuf {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let debug = Path::new(BIN).parent().unwrap().to_path_buf();
-    let target = debug.parent().unwrap().to_path_buf();
-    let p = debug.join("examples").join(name);
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let st = Command::new(env!("CARGO"))
-        .args(["build", "--example", name, "--target-dir"])
-        .arg(&target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("run cargo");
-    assert!(st.success(), "building example {name} failed");
-    assert!(p.exists(), "test server not built: {}", p.display());
-    p
-}
-
 /// `[[mcp_servers]]` entry for the stdio test server.
 fn stdio_entry(name: &str, default: &str, env: &[(&str, &str)], tools: &[(&str, &str)]) -> String {
     let mut s = format!(
         "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"{default}\"\ndefer_tools = false\n",
-        example_bin().display()
+        mcp_example_bin().display()
     );
     s.push_str("[mcp_servers.env]\n");
     for (k, v) in env {
@@ -77,7 +53,7 @@ fn stdio_entry(name: &str, default: &str, env: &[(&str, &str)], tools: &[(&str, 
 fn stdio_skills_entry(name: &str, env: &[(&str, &str)]) -> String {
     let mut s = format!(
         "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\nskills = true\n",
-        example_bin().display()
+        mcp_example_bin().display()
     );
     s.push_str("[mcp_servers.env]\n");
     for (k, v) in env {
@@ -92,7 +68,7 @@ fn stdio_skills_entry(name: &str, env: &[(&str, &str)]) -> String {
 fn stdio_tasks_entry(name: &str, env: &[(&str, &str)]) -> String {
     let mut s = format!(
         "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"allow\"\ndefer_tools = false\ntasks = true\n",
-        example_bin().display()
+        mcp_example_bin().display()
     );
     s.push_str("[mcp_servers.env]\n");
     for (k, v) in env {
@@ -106,7 +82,7 @@ fn stdio_tasks_entry(name: &str, env: &[(&str, &str)]) -> String {
 fn stdio_inline_files_entry(name: &str, tool_mode: &str, env: &[(&str, &str)]) -> String {
     let mut s = format!(
         "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"allow\"\n\n[mcp_servers.inline_files]\nenabled = true\nmax_inline_bytes = 64\n\n[mcp_servers.env]\n",
-        example_bin().display()
+        mcp_example_bin().display()
     );
     for (k, v) in env {
         s.push_str(&format!("{k} = \"{v}\"\n"));
@@ -4459,7 +4435,7 @@ async fn http_server_in_another_process_writes_an_artifact_through_an_ask_approv
     let d = tempfile::tempdir().unwrap();
     let notes = d.path().join("notes");
     std::fs::create_dir_all(&notes).unwrap();
-    let mut child = Command::new(example_named("mcp_test_http_server"))
+    let mut child = Command::new(build_mcp_example("mcp_test_http_server"))
         .env_clear()
         .env("MCPT_DIR", &notes)
         .stdout(Stdio::piped())
@@ -4504,7 +4480,7 @@ fn tee_entry(capture: &Path, env: &[(&str, &str)]) -> String {
     let mut s = format!(
         "\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"/usr/bin/tee {} | {}\"]\ndefault_approval = \"allow\"\ndefer_tools = false\n[mcp_servers.env]\n",
         capture.display(),
-        example_bin().display()
+        mcp_example_bin().display()
     );
     for (k, v) in env {
         s.push_str(&format!("{k} = \"{v}\"\n"));
