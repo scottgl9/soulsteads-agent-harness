@@ -4988,14 +4988,14 @@ async fn chat(
             }
             if let Some(id) = retry {
                 if let Some(ui) = &view {
-                    ui.begin_turn("/retry");
+                    ui.begin_turn("/retry", session.as_deref());
                 }
                 notice!("[retry] checking the current Workboard goal");
                 let work = engine.retry_goal_review(id, tok.clone());
                 let result = input.during(work, &tok).await;
                 ctl.lock().unwrap().current = None;
                 if let Some(ui) = &view {
-                    ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
+                    ui.end_turn(&session_store, &result);
                 }
                 match result {
                     Ok(outcome) => {
@@ -5047,7 +5047,7 @@ async fn chat(
                     &home,
                     ui.clone(),
                 );
-                ui.begin_turn(task);
+                ui.begin_turn(task, session.as_deref());
             }
             let turn = async {
                 if let Some(name) = skill {
@@ -5060,7 +5060,7 @@ async fn chat(
             let r = input.during(turn, &tok).await;
             ctl.lock().unwrap().current = None;
             if let Some(ui) = &view {
-                ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
+                ui.end_turn(&session_store, &r);
             }
             match r {
                 Ok(o) if o.run_id.is_empty() => {

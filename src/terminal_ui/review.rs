@@ -23,7 +23,26 @@ pub(super) struct Review {
     token: Arc<()>,
 }
 
+const EDIT_TITLE: &str = " Review workspace edits ";
+
 impl Review {
+    pub(super) fn text<'a>(title: &str, detail: &'a str) -> ratatui::text::Text<'a> {
+        // Preserve the exact review content and wrap points used for paging.
+        let mut text = ratatui::text::Text::from(detail);
+        if title == EDIT_TITLE {
+            for line in &mut text.lines {
+                if let Some(span) = line.spans.first() {
+                    if span.content.starts_with("+ ") {
+                        line.style = Style::default().fg(GREEN);
+                    } else if span.content.starts_with("- ") {
+                        line.style = Style::default().fg(RED);
+                    }
+                }
+            }
+        }
+        text
+    }
+
     pub(super) fn question(&self) -> bool {
         matches!(self.response, Response::Choice { .. })
     }
@@ -172,7 +191,7 @@ impl Approver for View {
         };
         let (tx, rx) = oneshot::channel();
         let title = if req.tool == soulsteads_harness::workspace_edit::TOOL {
-            " Review workspace edits "
+            EDIT_TITLE
         } else {
             " Approval required "
         };
@@ -193,6 +212,27 @@ impl Approver for View {
             } else {
                 deny("declined on the terminal".into())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_highlighting_preserves_every_row_and_page_boundary() {
+        let detail = "edit_files\n\nComplete arguments\n- 1 | \"old text\"\n+ 1 | \"new text\"";
+        let text = Review::text(EDIT_TITLE, detail);
+        assert_eq!(text.to_string(), detail);
+        assert_eq!(text.lines[3].style.fg, Some(RED));
+        assert_eq!(text.lines[4].style.fg, Some(GREEN));
+        for width in [26, 42, 96] {
+            let wrap = Wrap { trim: false };
+            assert_eq!(
+                Paragraph::new(text.clone()).wrap(wrap).line_count(width),
+                Paragraph::new(detail).wrap(wrap).line_count(width),
+            );
         }
     }
 }

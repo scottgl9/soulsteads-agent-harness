@@ -1,4 +1,4 @@
-use super::{safe, AMBER, EDGE, INK, MUTED, TEAL};
+use super::{safe, AMBER, BLUE, EDGE, GREEN, INK, MUTED, RED, TEAL, VIOLET};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -6,6 +6,66 @@ use ratatui::{
 };
 
 const CODE_BG: Color = Color::Rgb(30, 44, 62);
+
+/// Line-local highlighting keeps streamed, incomplete fences readable. Tokenize
+/// only the sanitized display text, never the source used for clipboard copy.
+fn code_line(input: &str, language: &str) -> Line<'static> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)
+            "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | //.* | \#.* |
+            \b(?:[0-9]+(?:\.[0-9]+)? | true|false|null|None|True|False |
+                let|mut|fn|impl|pub|use|struct|enum|trait|type|match|if|else|elif |
+                while|for|in|loop|break|continue|return|async|await|const|var |
+                function|export|import|from|class|def|new|try|catch|except|raise |
+                throw|with|as|do|done|then|fi)\b
+        "#,
+        )
+        .unwrap()
+    });
+    let text = safe(input, 16 * 1024, false);
+    let mut row = Line::from(Span::styled("  │ ", Style::default().fg(EDGE)));
+    let style = Style::default().fg(INK).bg(CODE_BG);
+    match language {
+        "diff" | "patch" => {
+            let color = if text.starts_with("@@") || text.starts_with("diff ") {
+                BLUE
+            } else if text.starts_with('+') {
+                GREEN
+            } else if text.starts_with('-') {
+                RED
+            } else {
+                INK
+            };
+            row.push_span(Span::styled(text, style.fg(color)));
+        }
+        "rs" | "rust" | "py" | "python" | "sh" | "bash" | "js" | "javascript" | "ts"
+        | "typescript" | "go" | "c" | "cpp" | "java" | "json" | "toml" | "yaml" | "yml" => {
+            let mut start = 0;
+            for token in TOKENS.find_iter(&text).take(256) {
+                if token.start() > start {
+                    row.push_span(Span::styled(text[start..token.start()].to_owned(), style));
+                }
+                let word = token.as_str();
+                let color = match word.as_bytes()[0] {
+                    b'"' | b'\'' => GREEN,
+                    b'#' | b'/' => MUTED,
+                    b'0'..=b'9' => AMBER,
+                    _ => VIOLET,
+                };
+                row.push_span(Span::styled(word.to_owned(), style.fg(color)));
+                start = token.end();
+            }
+            if start < text.len() {
+                row.push_span(Span::styled(text[start..].to_owned(), style));
+            }
+        }
+        _ => row.push_span(Span::styled(text, style)),
+    }
+    row
+}
 
 /// Render CommonMark as terminal widgets, not colored Markdown source. Raw
 /// HTML is inert text; links don't emit terminal hyperlinks or open anything.
@@ -63,7 +123,7 @@ pub(super) fn render(input: &str) -> Vec<Line<'static>> {
                         format!("  ╭─ {label} "),
                         Style::default().fg(EDGE),
                     ));
-                    out.code = true;
+                    out.code = Some(label.to_ascii_lowercase());
                 }
                 Tag::Table(_) => out.blank(),
                 Tag::TableRow | Tag::TableHead => {
@@ -101,7 +161,7 @@ pub(super) fn render(input: &str) -> Vec<Line<'static>> {
                     out.blank();
                 }
                 TagEnd::CodeBlock => {
-                    out.code = false;
+                    out.code = None;
                     out.lines
                         .push(Line::styled("  ╰─", Style::default().fg(EDGE)));
                     out.blank();
@@ -111,16 +171,10 @@ pub(super) fn render(input: &str) -> Vec<Line<'static>> {
                 TagEnd::Table => out.blank(),
                 _ => {}
             },
-            Event::Text(text) if out.code => {
-                for line in text.lines() {
-                    out.lines.push(Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(EDGE)),
-                        Span::styled(
-                            safe(line, 16 * 1024, false),
-                            Style::default().fg(INK).bg(CODE_BG),
-                        ),
-                    ]));
-                }
+            Event::Text(text) if out.code.is_some() => {
+                let language = out.code.as_deref().unwrap_or_default();
+                out.lines
+                    .extend(text.lines().map(|line| code_line(line, language)));
             }
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 for (i, line) in text.split('\n').enumerate() {
@@ -158,7 +212,7 @@ struct Transcript {
     styles: Vec<Style>,
     lists: Vec<Option<u64>>,
     quote: usize,
-    code: bool,
+    code: Option<String>,
 }
 
 impl Transcript {
@@ -205,6 +259,22 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_code_and_diffs_without_changing_literal_text() {
+        let row = code_line("let n = 42; // 例", "rust");
+        assert_eq!(row.to_string(), "  │ let n = 42; // 例");
+        for (token, color) in [("let", VIOLET), ("42", AMBER), ("// 例", MUTED)] {
+            assert!(row
+                .spans
+                .iter()
+                .any(|s| s.content == token && s.style.fg == Some(color)));
+        }
+        for (text, color) in [("+ hello", GREEN), ("- goodbye", RED), ("@@ context", BLUE)] {
+            assert_eq!(code_line(text, "diff").spans[1].style.fg, Some(color));
+        }
+        assert!(!code_line("x\x1b[0m", "js").to_string().contains('\x1b'));
+    }
 
     #[test]
     fn renders_structure_instead_of_markers_and_keeps_literal_code() {
