@@ -25,6 +25,8 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 **Pick up a release checklist tomorrow.** Ask the agent to check what’s ready and what still needs attention. If the session ends mid-task, you can return to see what actually ran and distinguish work that finished from work you still need to verify.
 
+**Review a patch before it lands.** With a source build, [rehearse an edit in isolation](docs/PATCH-REVIEW.md), get a second opinion on each affected file and decide whether to apply the exact reviewed changes.
+
 **Start with a single agent.** There’s no team to set up just to ask where a change belongs. Try one read-only task first, then add a separate worker or reviewer when the work warrants it.
 
 **Define a reusable agent identity.** In a source build, use [`AGENT.yaml`](docs/MARKDOWN-DEFINITIONS.md) for the agent’s role, voice and instructions. Keep project guidance in `AGENTS.md` and put repeatable steps in `WORKFLOW.md` or `WORKFLOW.yaml`.
@@ -108,6 +110,39 @@ Use the [session walkthrough](docs/START-HERE.md#inspect-and-recover) to find th
 Follow the [CodeCompanion setup](docs/EDITORS.md) to use Harness in Neovim.
 
 <a name="guides"></a>
+
+## Search with a self-hosted SearXNG instance
+
+Enable JSON alongside HTML in SearXNG's `settings.yml` and restart the instance.
+
+```yaml
+search:
+  formats: [html, json]
+```
+
+Add the endpoint to your agent TOML and include `web_search` in the existing
+tool grants. Keep your other tools and workspace path.
+
+```toml
+[searxng]
+endpoint = "http://127.0.0.1:18888/search"
+
+[grants]
+workspace = "/path/to/workspace"
+tools = ["web_search"]
+```
+
+Use HTTPS off loopback. Ask the agent to search for the Rust language and
+return the top link. Approve the query to receive titles, URLs and snippets.
+Without an approver, the default `ask` mode denies the call. To allow unattended
+searches, set `approval = { web_search = "allow" }` under `[grants]`.
+
+This tool contacts SearXNG directly, independently of gateway controls.
+The instance and its upstream engines can see queries. The model receives
+untrusted results and the session journal can contain both queries and results.
+Never include secrets. The tool takes a `query` of up to 256 characters and
+an optional `limit` of 1–10 (default 5). It never follows result links or
+redirects. Remove the grant to disable search.
 
 ## Operator guides
 
